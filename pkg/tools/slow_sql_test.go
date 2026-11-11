@@ -632,7 +632,7 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 // behaviour.
 func TestRegisterQuerySlowSqlTool(t *testing.T) {
 	s := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
-	registerQuerySlowSqlTool(s)
+	registerQuerySlowSqlTool(s, "")
 	tools := s.ListTools()
 	got, ok := tools["query-slow-sql"]
 	if !ok {
@@ -745,7 +745,7 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		defer func() { slowSQLExecuteQueryFn = prev }()
 
 		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Database-URI", "postgresql://root@db.example.com:26257/kwdb?sslmode=disable")
+		req.Header.Set("X-Database-URI", "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable")
 		req.Params.Arguments = map[string]any{
 			"limit":          5,
 			"min_latency_ms": 50.0,
@@ -762,7 +762,7 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		if calls.Load() != 1 {
 			t.Fatalf("SQL call count = %d, want 1", calls.Load())
 		}
-		if gotDBURL != "postgresql://root@db.example.com:26257/kwdb?sslmode=disable" {
+		if gotDBURL != "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable" {
 			t.Fatalf("DB URL passed through = %q, want X-Database-URI value", gotDBURL)
 		}
 		if !strings.Contains(gotQuery, "ORDER BY run_lat_avg DESC") {
@@ -835,7 +835,7 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		// Arguments deliberately left nil: this is the "call the tool with
 		// no arguments" path the spec's 默认查询 scenario pins.
 		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Database-URI", "postgresql://root@db.example.com:26257/kwdb?sslmode=disable")
+		req.Header.Set("X-Database-URI", "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable")
 
 		res, err := got.Handler(context.Background(), req)
 		if err != nil {

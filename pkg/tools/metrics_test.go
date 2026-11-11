@@ -691,7 +691,7 @@ func TestExecuteMetricsQuery(t *testing.T) {
 // argument binding shows up immediately.
 func TestRegisterQueryMetricsTool(t *testing.T) {
 	s := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
-	registerQueryMetricsTool(s)
+	registerQueryMetricsTool(s, "", "")
 	tools := s.ListTools()
 	got, ok := tools["query-metrics"]
 	if !ok {
@@ -843,9 +843,11 @@ func TestRegisterQueryMetricsTool(t *testing.T) {
 		}
 	})
 
-	t.Run("handler reads X-Database-URI and wraps failures as MCP error results", func(t *testing.T) {
+	t.Run("handler falls back from invalid header URI and wraps missing credentials as MCP error", func(t *testing.T) {
+		// An invalid header URI falls back to the empty default DSN. HTTPS
+		// must reject missing credentials before attempting any network call.
 		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Admin-Base-URL", "http://admin.example.com:8080")
+		req.Header.Set("X-Admin-Base-URL", "https://admin.example.com:8080")
 		req.Header.Set("X-Database-URI", "mysql://root@db.example.com:26257/kwdb")
 		req.Params.Arguments = map[string]any{
 			"metric_names": []string{"cr.node.sql.query.count"},
@@ -859,14 +861,14 @@ func TestRegisterQueryMetricsTool(t *testing.T) {
 			t.Fatalf("handler should wrap the failure in the result, got transport error: %v", err)
 		}
 		if !res.IsError {
-			t.Fatalf("handler should have reported an error result for a non-postgresql X-Database-URI, got %+v", res.Content)
+			t.Fatalf("handler should have reported missing credentials after URI fallback, got %+v", res.Content)
 		}
 		text, ok := mcp.AsTextContent(res.Content[0])
 		if !ok {
 			t.Fatalf("error result content[0] = %T, want mcp.TextContent", res.Content[0])
 		}
-		if !strings.Contains(text.Text, "X-Database-URI") {
-			t.Fatalf("error text %q should mention X-Database-URI", text.Text)
+		if !strings.Contains(text.Text, missingAdminPasswordError) {
+			t.Fatalf("error text %q should mention missing admin credentials", text.Text)
 		}
 	})
 }
