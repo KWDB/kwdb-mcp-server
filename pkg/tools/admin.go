@@ -259,11 +259,10 @@ func sanitizeAdminRequestError(rawURL string, err error) error {
 	parsed, parseErr := neturl.Parse(rawURL)
 	safeURL := rawURL
 	if parseErr == nil {
-		clean := *parsed
-		clean.User = nil
-		clean.RawQuery = ""
-		clean.Fragment = ""
+		// Keep only scheme and host so path/query/fragment tokens cannot leak.
+		clean := neturl.URL{Scheme: parsed.Scheme, Host: parsed.Host}
 		safeURL = clean.String()
+		message = strings.ReplaceAll(message, parsed.Redacted(), safeURL)
 	}
 	message = strings.ReplaceAll(message, rawURL, safeURL)
 	if parseErr == nil {

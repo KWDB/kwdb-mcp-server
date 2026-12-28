@@ -143,6 +143,11 @@ func TestValidateDatabaseURI(t *testing.T) {
 			wantErr: "explicit port is required",
 		},
 		{
+			name:    "unbracketed IPv6 DSN is rejected",
+			uri:     "postgresql://user:dummysecret@::1:8080/kwdb",
+			wantErr: "IPv6 hosts must be bracketed",
+		},
+		{
 			name:    "query host override is rejected",
 			uri:     "postgresql://user:dummysecret@db.example.com:26257/kwdb?sslmode=disable&host=evil.example.com",
 			wantErr: "must not override host or port",

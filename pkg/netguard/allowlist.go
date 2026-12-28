@@ -110,9 +110,10 @@ func (a *Allowlist) Allows(host, port string) bool {
 // host and port against the allowlist. Client-supplied DSNs must contain an
 // explicit port: lib/pq otherwise applies its own default (5432) or PGPORT,
 // which may differ from db.ParseDBURL's default and bypass a host:port rule.
-// Query parameters that lib/pq would use to override the target (host, port,
-// hostaddr) are rejected as well. Errors never echo the raw DSN or its
-// credentials.
+// IPv6 hosts must be bracketed so net/url and lib/pq agree on where the host
+// ends and the port begins. Query parameters that lib/pq would use to
+// override the target (host, port, hostaddr) are rejected as well. Errors
+// never echo the raw DSN or its credentials.
 func (a *Allowlist) ValidateDatabaseURI(rawURI string) error {
 	if a == nil || len(a.entries) == 0 {
 		return nil
@@ -124,8 +125,8 @@ func (a *Allowlist) ValidateDatabaseURI(rawURI string) error {
 	if err != nil {
 		return fmt.Errorf("invalid %s: malformed database URI", HeaderDatabaseURI)
 	}
-	if u.Port() == "" {
-		return fmt.Errorf("invalid %s: an explicit port is required when the host allowlist is enabled", HeaderDatabaseURI)
+	if _, _, splitErr := net.SplitHostPort(u.Host); splitErr != nil || u.Port() == "" {
+		return fmt.Errorf("invalid %s: an explicit port is required and IPv6 hosts must be bracketed when the host allowlist is enabled", HeaderDatabaseURI)
 	}
 	for key := range u.Query() {
 		switch strings.ToLower(key) {

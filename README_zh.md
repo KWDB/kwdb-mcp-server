@@ -73,7 +73,7 @@ KWDB MCP Server 实现以下安全性能。
 #### 目标主机白名单（`--allowed-db-hosts`）
 
 - 该参数接受逗号分隔的精确主机名或 `host:port` 条目，例如 `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`。主机名比较不区分大小写。仅写主机名表示允许该主机的所有端口；写 `host:port` 表示只允许该端口。IPv6 带端口时必须使用方括号（`[::1]:26257`）；不带端口的裸 IPv6 字面量按“仅主机”条目处理。
-- 白名单对所有客户端提供的目标生效：`read-query`、`write-query`、`query-metrics`、`query-slow-sql` 的 `X-Database-URI`，读取数据库 URI 的 HTTP 资源（`kwdb://product_info`、`kwdb://db_info/...`），以及 `X-Admin-Base-URL`。当未设置 `X-Admin-Base-URL` 和 `--admin-base-url`、admin URL 由客户端提供的 DSN 派生时，派生出的 admin 主机（端口 `8080`）同样会接受校验。启用白名单时，客户端 DSN 必须显式包含端口（省略端口的 DSN 会被拒绝，因为 lib/pq 会应用自己的默认值或 `PGPORT`），并拒绝 `host`/`port`/`hostaddr` 查询参数覆盖目标。admin URL 未显式指定端口时按协议默认端口（`http` 为 `80`，`https` 为 `443`）校验。
+- 白名单对所有客户端提供的目标生效：`read-query`、`write-query`、`query-metrics`、`query-slow-sql` 的 `X-Database-URI`，读取数据库 URI 的 HTTP 资源（`kwdb://product_info`、`kwdb://db_info/...`），以及 `X-Admin-Base-URL`。当未设置 `X-Admin-Base-URL` 和 `--admin-base-url`、admin URL 由客户端提供的 DSN 派生时，派生出的 admin 主机（端口 `8080`）同样会接受校验。启用白名单时，客户端 DSN 必须显式包含端口且 IPv6 主机必须加方括号（省略端口或使用未加方括号的 IPv6 DSN 会被拒绝，因为 lib/pq 会应用自己的默认值或 `PGPORT`，或以不同方式解析主机和端口），并拒绝 `host`/`port`/`hostaddr` 查询参数覆盖目标。admin URL 未显式指定端口时按协议默认端口（`http` 为 `80`，`https` 为 `443`）校验。
 - 被拒绝或格式错误的客户端目标会在任何数据库或 admin 网络调用之前返回错误。错误消息只包含目标主机和端口，不会回显 DSN 凭据、userinfo 或原始连接串。
 - **运维方提供的默认配置始终受信任。** 启动连接串、单库回退 DSN（`DefaultDatabaseURI`）和 `--admin-base-url` 不参与白名单校验；白名单只限制客户端提供、或由客户端 DSN 派生的目标。
 - `--allowed-db-hosts` 为空时保持原有的“全部允许”行为，并在启动日志中输出警告。多租户或经网关对外暴露的部署应显式配置该参数。
