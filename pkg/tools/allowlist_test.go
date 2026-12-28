@@ -90,6 +90,27 @@ func TestReadWriteToolsBlockDisallowedDatabaseTarget(t *testing.T) {
 	}
 }
 
+func TestAdminRequestErrorsRedactURLSecrets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	host := strings.TrimPrefix(srv.URL, "http://")
+	srv.Close()
+
+	target := "http://apikey-token-123@" + host + "/base?token=query-secret"
+	_, _, err := doAdminRequest(context.Background(), http.MethodPost, target, []byte(`{}`), "", "", false)
+	if err == nil {
+		t.Fatal("doAdminRequest to closed server succeeded, want error")
+	}
+	message := err.Error()
+	if !strings.HasPrefix(message, "admin request failed: ") {
+		t.Fatalf("error = %q, want admin request failure", message)
+	}
+	for _, secret := range []string{"apikey-token-123", "query-secret"} {
+		if strings.Contains(message, secret) {
+			t.Errorf("admin request error leaked %q: %s", secret, message)
+		}
+	}
+}
+
 func metricsRequest(headers map[string]string) mcp.CallToolRequest {
 	request := mcp.CallToolRequest{Header: http.Header{}}
 	for key, value := range headers {

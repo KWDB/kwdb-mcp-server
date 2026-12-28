@@ -107,14 +107,31 @@ func (a *Allowlist) Allows(host, port string) bool {
 }
 
 // ValidateDatabaseURI parses a client-supplied database DSN and checks its
-// host (and effective port, defaulting to 26257) against the allowlist.
-// Errors never echo the raw DSN or its credentials.
+// host and port against the allowlist. Client-supplied DSNs must contain an
+// explicit port: lib/pq otherwise applies its own default (5432) or PGPORT,
+// which may differ from db.ParseDBURL's default and bypass a host:port rule.
+// Query parameters that lib/pq would use to override the target (host, port,
+// hostaddr) are rejected as well. Errors never echo the raw DSN or its
+// credentials.
 func (a *Allowlist) ValidateDatabaseURI(rawURI string) error {
 	if a == nil || len(a.entries) == 0 {
 		return nil
 	}
 	if strings.TrimSpace(rawURI) == "" {
 		return fmt.Errorf("invalid %s: empty database URI", HeaderDatabaseURI)
+	}
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return fmt.Errorf("invalid %s: malformed database URI", HeaderDatabaseURI)
+	}
+	if u.Port() == "" {
+		return fmt.Errorf("invalid %s: an explicit port is required when the host allowlist is enabled", HeaderDatabaseURI)
+	}
+	for key := range u.Query() {
+		switch strings.ToLower(key) {
+		case "host", "port", "hostaddr":
+			return fmt.Errorf("invalid %s: query parameters must not override host or port", HeaderDatabaseURI)
+		}
 	}
 	info, err := db.ParseDBURL(rawURI)
 	if err != nil {

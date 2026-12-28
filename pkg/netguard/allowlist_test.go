@@ -138,8 +138,19 @@ func TestValidateDatabaseURI(t *testing.T) {
 			uri:  "postgresql://user:dummysecret@db.example.com:26257/kwdb",
 		},
 		{
-			name: "allowed host uses default DSN port 26257",
-			uri:  "postgresql://user:dummysecret@db.example.com/kwdb",
+			name:    "portless DSN is rejected",
+			uri:     "postgresql://user:dummysecret@db.example.com/kwdb",
+			wantErr: "explicit port is required",
+		},
+		{
+			name:    "query host override is rejected",
+			uri:     "postgresql://user:dummysecret@db.example.com:26257/kwdb?sslmode=disable&host=evil.example.com",
+			wantErr: "must not override host or port",
+		},
+		{
+			name:    "query port override is rejected",
+			uri:     "postgresql://user:dummysecret@db.example.com:26257/kwdb?sslmode=disable&port=6543",
+			wantErr: "must not override host or port",
 		},
 		{
 			name:    "allowed host with wrong port is denied",
