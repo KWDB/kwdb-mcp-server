@@ -117,6 +117,12 @@ type HTTPTLSConfig struct {
 	KeyFile  string
 }
 
+// HTTPOptions controls the Streamable HTTP transport.
+type HTTPOptions struct {
+	TLS            *HTTPTLSConfig
+	AllowedOrigins []string
+}
+
 // Enabled returns true when both certificate and private key are configured.
 func (c *HTTPTLSConfig) Enabled() bool {
 	return c != nil && c.CertFile != "" && c.KeyFile != ""
@@ -144,7 +150,19 @@ func (c *HTTPTLSConfig) Validate() error {
 // If tlsConfig is enabled, mcp-go's StreamableHTTPServer is started with
 // server.WithTLSCert (TLS validation and ListenAndServeTLS are handled inside mcp-go).
 func ServeHTTP(s *server.MCPServer, addr string, tlsConfig *HTTPTLSConfig) error {
+	return ServeHTTPWithOptions(s, addr, HTTPOptions{TLS: tlsConfig})
+}
+
+// ServeHTTPWithOptions starts the Streamable HTTP transport with explicit
+// Origin validation. Only exact origins listed in AllowedOrigins may send an
+// Origin header; requests without an Origin header are unaffected.
+func ServeHTTPWithOptions(s *server.MCPServer, addr string, opts HTTPOptions) error {
+	tlsConfig := opts.TLS
 	if err := tlsConfig.Validate(); err != nil {
+		return err
+	}
+	allowedOrigins, err := normalizeOrigins(opts.AllowedOrigins)
+	if err != nil {
 		return err
 	}
 
@@ -181,8 +199,13 @@ func ServeHTTP(s *server.MCPServer, addr string, tlsConfig *HTTPTLSConfig) error
 	// mcp-go 在使用 WithStreamableHTTPServer 时不会帮我们注册路由，这里显式挂载 /mcp。
 	streamable := server.NewStreamableHTTPServer(s, httpOpts...)
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", streamable)
+	mux.Handle("/mcp", withOriginGuard(streamable, allowedOrigins))
 	baseHTTPServer.Handler = mux
+	if len(allowedOrigins) == 0 {
+		log.Printf("HTTP Origin allowlist is empty; requests carrying an Origin header will be rejected")
+	} else {
+		log.Printf("HTTP Origin allowlist: %s", strings.Join(allowedOrigins, ", "))
+	}
 
 	return streamable.Start(addr)
 }

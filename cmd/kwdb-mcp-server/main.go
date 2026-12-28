@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -19,12 +20,16 @@ func main() {
 	var tlsCertFile string
 	var tlsKeyFile string
 	var adminBaseURL string
+	var host string
+	var allowedOrigins string
 	var showVersion bool
 
 	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse, or http)")
 	flag.StringVar(&transport, "transport", "stdio", "Transport type (stdio, sse, or http)")
 	flag.StringVar(&port, "p", "8080", "Port to listen on for HTTP/SSE mode")
 	flag.StringVar(&port, "port", "8080", "Port to listen on for HTTP/SSE mode")
+	flag.StringVar(&host, "host", "127.0.0.1", "Host or interface to bind for HTTP/SSE mode (use 0.0.0.0 to listen on all interfaces)")
+	flag.StringVar(&allowedOrigins, "allowed-origins", "", "Comma-separated exact Origins allowed to call the HTTP endpoint (e.g. http://localhost:3000); empty rejects every request carrying an Origin header")
 	flag.StringVar(&tlsCertFile, "tls-cert", "", "TLS certificate file for HTTP mode (requires --tls-key)")
 	flag.StringVar(&tlsKeyFile, "tls-key", "", "TLS private key file for HTTP mode (requires --tls-cert)")
 	flag.StringVar(&adminBaseURL, "admin-base-url", "", "Default KWDB admin HTTP base URL for query-metrics (e.g. http://10.180.153.130:8081). Lower priority than per-request X-Admin-Base-URL header; higher priority than DB URL derivation.")
@@ -45,7 +50,10 @@ func main() {
 	if err != nil || port == "" || port[0] == '-' || portNum < 0 || portNum > 65535 {
 		log.Fatalf("Invalid port: %s (must be 0-65535)", port)
 	}
-	addr := ":" + port
+	if strings.TrimSpace(host) == "" {
+		log.Fatalf("Invalid host: must not be empty")
+	}
+	addr := net.JoinHostPort(host, port)
 
 	// Get remaining non-flag arguments (optional connection string)
 	args := flag.Args()
@@ -82,7 +90,7 @@ func main() {
 	case "sse":
 		baseURL := os.Getenv("BASE_URL")
 		if baseURL == "" {
-			baseURL = "http://localhost" + addr
+			baseURL = "http://" + net.JoinHostPort("localhost", port)
 		}
 		log.Printf("Starting MCP server with SSE transport on %s...", addr)
 		if err := server.ServeSSE(s, addr, baseURL); err != nil {
@@ -97,8 +105,15 @@ func main() {
 		if httpTLSConfig.Enabled() {
 			protocol = "HTTPS"
 		}
+		origins, err := server.ParseAllowedOrigins(allowedOrigins)
+		if err != nil {
+			log.Fatalf("Invalid allowed origins: %v", err)
+		}
 		log.Printf("Starting MCP server with %s transport on %s...", protocol, addr)
-		if err := server.ServeHTTP(s, addr, httpTLSConfig); err != nil {
+		if err := server.ServeHTTPWithOptions(s, addr, server.HTTPOptions{
+			TLS:            httpTLSConfig,
+			AllowedOrigins: origins,
+		}); err != nil {
 			log.Fatalf("Failed to start HTTP server: %v", err)
 		}
 	default:

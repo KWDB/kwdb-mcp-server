@@ -83,6 +83,7 @@ KWDB MCP Server 可与任何支持 MCP 协议的 LLM Agent 配合使用。LLM Ag
   - `sse`：SSE 模式（即将弃用）
   - `http`：HTTP 模式（推荐）
 - `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
+- `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`；如需远程访问需显式传入 `0.0.0.0`。
 - `--admin-base-url`：可选。目标 KWDB 实例的默认 admin HTTP 基础地址，供 `query-metrics-history` 使用。
 - `username`：连接 KWDB 数据库的用户名。
 - `password`：身份验证时使用的密码。

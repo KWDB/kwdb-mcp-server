@@ -374,7 +374,8 @@ Parameters:
     CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-http
     ```
 
-- The HTTP service listens on `0.0.0.0:<port>` by default, and the MCP endpoint is `http://<host>:<port>/mcp`. When started without a connection string (stateless mode), clients must send the `X-Database-URI` request header with each `read-query` / `write-query` call.
+- The HTTP service listens on `127.0.0.1:<port>` by default, and the MCP endpoint is `http://<host>:<port>/mcp`. Set `--host 0.0.0.0` explicitly to accept connections from other machines. When started without a connection string (stateless mode), clients must send the `X-Database-URI` request header with each `read-query` / `write-query` call.
+- The Streamable HTTP endpoint validates the `Origin` header. Requests without an `Origin` header are allowed; requests carrying one must match an origin configured with `--allowed-origins`, otherwise they are rejected with HTTP 403. When `--allowed-origins` is empty, all requests carrying an `Origin` header are rejected. Example: `--allowed-origins http://localhost:3000,https://client.example.com`.
 - The inspection tools (`query-metrics`, `query-slow-sql`) derive Basic Auth and the admin endpoint URL from the `X-Database-URI` connection string; send `X-Admin-Base-URL` to override the derived URL.
 
 - **HTTPS (TLS)** is optional: pass both `--tls-cert` and `--tls-key` with PEM file paths. The server then listens with TLS; the MCP endpoint is `https://<host>:<port>/mcp`. If only one of the two flags is set, the process exits with an error. TLS is implemented via [mcp-go](https://github.com/mark3labs/mcp-go) `WithTLSCert` (requires mcp-go v0.39+).
@@ -390,6 +391,8 @@ Parameters:
   - `sse`: SSE mode (deprecated)
   - `http`: HTTP mode (recommended)
 - `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
+- `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1`. Use `0.0.0.0` only when remote access is intended.
+- `--allowed-origins`: Optional comma-separated list of exact `Origin` values allowed by the HTTP endpoint (for example `http://localhost:3000,https://client.example.com`). Empty rejects every request that carries an `Origin` header.
 - `--tls-cert` / `--tls-key`: Optional. PEM certificate and private key for HTTP mode HTTPS. Both must be set together; only applies when `-t http`.
 - `username`: Username for connecting to the KWDB database.
 - `password`: Password for authentication.
@@ -419,6 +422,7 @@ Parameters:
   - `sse`: SSE mode (deprecated)
   - `http`: HTTP mode (recommended)
 - `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
+- `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1` (SSE mode is deprecated).
 - `username`: Username for connecting to the KWDB database.
 - `password`: Password for authentication.
 - `hostname`: IP address of the KWDB database.
