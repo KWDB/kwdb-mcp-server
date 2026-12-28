@@ -366,7 +366,8 @@ KWDB MCP Server 支持以下三种传输机制：
     CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-http
     ```
 
-- HTTP 服务默认监听 `0.0.0.0:<port>`，MCP 端点为 `http://<host>:<port>/mcp`。若以无连接串方式启动（无状态多租户模式），客户端在每次 `read-query` / `write-query` 调用时需携带 `X-Database-URI` 请求头。
+- HTTP 服务默认监听 `127.0.0.1:<port>`，MCP 端点为 `http://<host>:<port>/mcp`。如需从其他机器访问，必须显式传入 `--host 0.0.0.0`。若以无连接串方式启动（无状态多租户模式），客户端在每次 `read-query` / `write-query` 调用时需携带 `X-Database-URI` 请求头。
+- Streamable HTTP 端点会校验 `Origin` 请求头。未携带 `Origin` 的请求可以通过；携带 `Origin` 的请求必须与 `--allowed-origins` 配置的某个来源完全匹配，否则返回 HTTP 403。`--allowed-origins` 为空时，所有携带 `Origin` 的请求都会被拒绝。示例：`--allowed-origins http://localhost:3000,https://client.example.com`。
 - 巡检工具(`query-metrics`、`query-slow-sql`)的 Basic Auth 与 admin 端点 URL 从 `X-Database-URI` 连接串自动派生;如需覆盖派生 URL,携带 `X-Admin-Base-URL` 请求头。
 
 - **HTTPS（TLS）** 为可选：同时传入 `--tls-cert` 与 `--tls-key`（PEM 证书与私钥路径）即启用 TLS，端点为 `https://<host>:<port>/mcp`。只传其中一个会直接报错退出。TLS 由 [mcp-go](https://github.com/mark3labs/mcp-go) 的 `WithTLSCert` 提供（需 mcp-go v0.39+）。
@@ -382,6 +383,8 @@ KWDB MCP Server 支持以下三种传输机制：
   - `sse`：SSE 模式（即将弃用）
   - `http`：HTTP 模式（推荐）
 - `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
+- `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`；仅在确需远程访问时使用 `0.0.0.0`。
+- `--allowed-origins`：可选，逗号分隔的精确 `Origin` 允许列表（如 `http://localhost:3000,https://client.example.com`），仅对 HTTP 模式生效；为空时拒绝所有携带 `Origin` 的请求。
 - `--tls-cert` / `--tls-key`：可选。HTTP 模式下的 PEM 证书与私钥，须同时指定；仅在与 `-t http` 一起使用时生效。
 - `username`：连接 KWDB 数据库的用户名。
 - `password`：身份验证时使用的密码。
@@ -408,7 +411,7 @@ KWDB MCP Server 支持以下三种传输机制：
     CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-sse
     ```
 
-- SSE 服务默认监听 `0.0.0.0:<port>`，SSE 端点为 `http://<host>:<port>/sse`
+- SSE 服务默认监听 `127.0.0.1:<port>`，SSE 端点为 `http://<host>:<port>/sse`；如需远程访问需显式传入 `--host 0.0.0.0`。
 
 参数说明：
 
@@ -417,6 +420,7 @@ KWDB MCP Server 支持以下三种传输机制：
   - `sse`：SSE 模式（即将弃用）
   - `http`：HTTP 模式（推荐）
 - `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
+- `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`（SSE 模式即将弃用）。
 - `username`：连接 KWDB 数据库的用户名。
 - `password`：身份验证时使用的密码。
 - `hostname`：KWDB 数据库的 IP 地址。

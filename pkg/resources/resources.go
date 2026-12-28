@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"regexp"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
@@ -184,7 +185,7 @@ func registerTableResource(s *server.MCPServer, tableName string) {
 		tableMetadata, err := db.GetTableMetadata(tableName)
 		if err != nil {
 			// Log the error but continue without metadata
-			fmt.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
+			log.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
 			tableMetadata = map[string]interface{}{}
 		}
 
@@ -192,7 +193,7 @@ func registerTableResource(s *server.MCPServer, tableName string) {
 		exampleQueries, err := db.GetTableExampleQueries(tableName)
 		if err != nil {
 			// Log the error but continue
-			fmt.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
+			log.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
 			exampleQueries = map[string][]string{
 				"read":  {},
 				"write": {},
@@ -390,7 +391,7 @@ func registerTableResourceTemplate(s *server.MCPServer) {
 		tableMetadata, err := db.GetTableMetadata(tableName)
 		if err != nil {
 			// Log the error but continue without metadata
-			fmt.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
+			log.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
 			tableMetadata = map[string]interface{}{}
 		}
 
@@ -398,7 +399,7 @@ func registerTableResourceTemplate(s *server.MCPServer) {
 		exampleQueries, err := db.GetTableExampleQueries(tableName)
 		if err != nil {
 			// Log the error but continue
-			fmt.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
+			log.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
 			exampleQueries = map[string][]string{
 				"read":  {},
 				"write": {},

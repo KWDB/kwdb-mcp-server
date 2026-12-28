@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"math"
 	"regexp"
 	"strings"
@@ -420,7 +421,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 			// If error, set default values but return the database name as provided
 			engineType = "KaiwuDB"
 			// Log the error but continue
-			fmt.Printf("Warning: Failed to execute SHOW DATABASES WITH COMMENT: %v\n", err)
+			log.Printf("Warning: Failed to execute SHOW DATABASES WITH COMMENT: %v\n", err)
 			return nil // Continue execution even on error
 		}
 		defer rows.Close()
@@ -428,7 +429,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		// Get column names to handle different column orders
 		columns, err := rows.Columns()
 		if err != nil {
-			fmt.Printf("Warning: Failed to get column names: %v\n", err)
+			log.Printf("Warning: Failed to get column names: %v\n", err)
 			engineType = "KaiwuDB"
 		} else {
 			// Find the index of database_name, engine_type and comment columns
@@ -447,7 +448,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 			}
 
 			if dbNameIdx == -1 || engineTypeIdx == -1 {
-				fmt.Printf("Warning: Could not find database_name or engine_type columns in SHOW DATABASES result\n")
+				log.Printf("Warning: Could not find database_name or engine_type columns in SHOW DATABASES result\n")
 				engineType = "KaiwuDB"
 			} else {
 				// Scan through results to find the matching database
@@ -461,7 +462,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 					}
 
 					if err := rows.Scan(valuePtrs...); err != nil {
-						fmt.Printf("Warning: Failed to scan database row: %v\n", err)
+						log.Printf("Warning: Failed to scan database row: %v\n", err)
 						continue
 					}
 
@@ -507,7 +508,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 
 				if !found {
 					engineType = "KaiwuDB"
-					fmt.Printf("Warning: Database %s not found in SHOW DATABASES results\n", dbName)
+					log.Printf("Warning: Database %s not found in SHOW DATABASES results\n", dbName)
 				}
 			}
 		}
@@ -536,7 +537,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		return err
 	})
 	if err != nil {
-		fmt.Printf("Warning: Failed to get database encoding: %v\n", err)
+		log.Printf("Warning: Failed to get database encoding: %v\n", err)
 	}
 
 	// Add database owner
@@ -558,7 +559,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		return err
 	})
 	if err != nil {
-		fmt.Printf("Warning: Failed to get database owner: %v\n", err)
+		log.Printf("Warning: Failed to get database owner: %v\n", err)
 	}
 
 	// Add database creation time information
@@ -583,7 +584,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		return err
 	})
 	if err != nil {
-		fmt.Printf("Warning: Failed to get database creation time: %v\n", err)
+		log.Printf("Warning: Failed to get database creation time: %v\n", err)
 	}
 
 	// Return database info
@@ -817,7 +818,7 @@ func GetTablesForDatabase(databaseName string) ([]string, error) {
 		rows, err := db.Query(query, databaseName)
 		if err != nil {
 			// If the first approach fails, try an alternative approach
-			fmt.Printf("Warning: First approach to get tables for database %s failed: %v\n", databaseName, err)
+			log.Printf("Warning: First approach to get tables for database %s failed: %v\n", databaseName, err)
 
 			// Second approach: Try to use pg_tables
 			query = `
@@ -866,7 +867,7 @@ func getCurrentDatabase() string {
 	err := GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
 		err := db.QueryRow("SELECT current_database()").Scan(&dbName)
 		if err != nil {
-			fmt.Printf("Warning: Failed to get current database name: %v\n", err)
+			log.Printf("Warning: Failed to get current database name: %v\n", err)
 			return err
 		}
 		return nil
@@ -1087,7 +1088,7 @@ func GetTableMetadata(tableName string) (map[string]interface{}, error) {
 			rows, err := db.Query(tableTypeQuery)
 			if err != nil {
 				showTableTypesErr = err
-				fmt.Printf("Warning: Failed to get table types from SHOW TABLES WITH COMMENT: %v\n", err)
+				log.Printf("Warning: Failed to get table types from SHOW TABLES WITH COMMENT: %v\n", err)
 				if strings.Contains(createTableSQL, "TAGS") || strings.Contains(createTableSQL, "TIME SERIES") {
 					tableType = "TIME SERIES TABLE"
 				} else {
@@ -1102,7 +1103,7 @@ func GetTableMetadata(tableName string) (map[string]interface{}, error) {
 			var currentTable, currentType, currentComment string
 			for rows.Next() {
 				if err := rows.Scan(&currentTable, &currentType, &currentComment); err != nil {
-					fmt.Printf("Warning: Error scanning table type and comment: %v\n", err)
+					log.Printf("Warning: Error scanning table type and comment: %v\n", err)
 					continue
 				}
 				if currentTable == tableName {
@@ -1144,7 +1145,7 @@ func GetTableMetadata(tableName string) (map[string]interface{}, error) {
 		// Get indexes and primary key
 		indexes, primaryKey, err := GetTableIndexes(tableName, createTableSQL, tableType)
 		if err != nil {
-			fmt.Printf("Warning: Failed to get indexes for table %s: %v\n", tableName, err)
+			log.Printf("Warning: Failed to get indexes for table %s: %v\n", tableName, err)
 		} else {
 			metadata["indexes"] = indexes
 			if len(primaryKey) > 0 {

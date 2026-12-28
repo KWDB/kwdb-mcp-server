@@ -84,6 +84,7 @@ Parameters:
   - `sse`: SSE mode (deprecated)
   - `http`: HTTP mode (recommended)
 - `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
+- `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1`; pass `0.0.0.0` only when remote access is intended.
 - `--admin-base-url`: Optional. Default admin HTTP base URL of the target KWDB instance, used by `query-metrics-history`.
 - `username`: Username for connecting to the KWDB database.
 - `password`: Password for authentication.
