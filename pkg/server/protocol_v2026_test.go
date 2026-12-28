@@ -423,7 +423,7 @@ func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
 		t.Fatalf("stdio Listen: %v", err)
 	}
 
-	var responses []map[string]any
+	responses := make(map[float64]map[string]any)
 	scanner := bufio.NewScanner(&output)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -434,7 +434,11 @@ func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
 		if err := json.Unmarshal(line, &response); err != nil {
 			t.Fatalf("stdout contains a non-JSON-RPC line %q: %v", line, err)
 		}
-		responses = append(responses, response)
+		id, ok := response["id"].(float64)
+		if !ok {
+			t.Fatalf("stdio response has no numeric id: %#v", response)
+		}
+		responses[id] = response
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("scan stdout: %v", err)
@@ -443,8 +447,8 @@ func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
 		t.Fatalf("stdio returned %d responses, want 2: %#v", len(responses), responses)
 	}
 
-	discoverResult := rpcResult(t, responses[0])
+	discoverResult := rpcResult(t, responses[1])
 	requireModernMetadata(t, discoverResult, "public")
-	toolsResult := rpcResult(t, responses[1])
+	toolsResult := rpcResult(t, responses[2])
 	requireModernMetadata(t, toolsResult, "public")
 }
