@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"log"
 	"strings"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
@@ -55,7 +56,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		DBDescription = "# KWDB Database\n\nKWDB is a distributed SQL database compatible with PostgreSQL and CockroachDB."
-		fmt.Printf("Warning: Failed to load database description file: %v\n", err)
+		log.Printf("Warning: Failed to load database description file: %v\n", err)
 	}
 
 	// Load syntax guide
@@ -63,7 +64,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		SyntaxGuide = "# KWDB SQL Syntax Guide\n\nKWDB supports standard SQL syntax compatible with PostgreSQL and CockroachDB."
-		fmt.Printf("Warning: Failed to load syntax guide file: %v\n", err)
+		log.Printf("Warning: Failed to load syntax guide file: %v\n", err)
 	}
 
 	// Load read query examples template
@@ -71,7 +72,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		ReadExamplesTemplate = ""
-		fmt.Printf("Warning: Failed to load read examples file: %v\n", err)
+		log.Printf("Warning: Failed to load read examples file: %v\n", err)
 	}
 
 	// Load write query examples template
@@ -79,7 +80,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		WriteExamplesTemplate = ""
-		fmt.Printf("Warning: Failed to load write examples file: %v\n", err)
+		log.Printf("Warning: Failed to load write examples file: %v\n", err)
 	}
 
 	// Load use case guides
@@ -92,7 +93,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		ClusterManagementGuide = ""
-		fmt.Printf("Warning: Failed to load cluster management guide file: %v\n", err)
+		log.Printf("Warning: Failed to load cluster management guide file: %v\n", err)
 	}
 
 	// Data migration guide
@@ -100,7 +101,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		DataMigrationGuide = ""
-		fmt.Printf("Warning: Failed to load data migration guide file: %v\n", err)
+		log.Printf("Warning: Failed to load data migration guide file: %v\n", err)
 	}
 
 	// Installation guide
@@ -108,7 +109,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		InstallationGuide = ""
-		fmt.Printf("Warning: Failed to load installation guide file: %v\n", err)
+		log.Printf("Warning: Failed to load installation guide file: %v\n", err)
 	}
 
 	// Performance tuning guide
@@ -116,7 +117,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		PerformanceTuningGuide = ""
-		fmt.Printf("Warning: Failed to load performance tuning guide file: %v\n", err)
+		log.Printf("Warning: Failed to load performance tuning guide file: %v\n", err)
 	}
 
 	// Troubleshooting guide
@@ -124,7 +125,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		TroubleshootingGuide = ""
-		fmt.Printf("Warning: Failed to load troubleshooting guide file: %v\n", err)
+		log.Printf("Warning: Failed to load troubleshooting guide file: %v\n", err)
 	}
 
 	// Backup and restore guide
@@ -132,7 +133,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		BackupRestoreGuide = ""
-		fmt.Printf("Warning: Failed to load backup and restore guide file: %v\n", err)
+		log.Printf("Warning: Failed to load backup and restore guide file: %v\n", err)
 	}
 
 	// DBA template
@@ -140,7 +141,7 @@ func init() {
 	if err != nil {
 		// Provide default content if file loading fails
 		DBATemplate = ""
-		fmt.Printf("Warning: Failed to load DBA template file: %v\n", err)
+		log.Printf("Warning: Failed to load DBA template file: %v\n", err)
 	}
 }
 
