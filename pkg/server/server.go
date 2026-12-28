@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/prompts"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/resources"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/tools"
@@ -36,10 +38,24 @@ const (
 // header is omitted (single-DB mode); without this, admin tools would not
 // have access to the DSN credentials needed to sign Basic Auth against a
 // TLS admin endpoint.
+//
+// AllowedDBHosts is the comma-separated allowlist flag value (--allowed-db-hosts).
+// It restricts client-supplied X-Database-URI and X-Admin-Base-URL targets,
+// including admin URLs derived from a client DSN. It never restricts the
+// operator-provided ConnectionString, DefaultDatabaseURI or
+// DefaultAdminBaseURL. Empty means allow-all and logs a startup warning.
+//
+// RateLimitRPS is the sustained per-client tools/call rate limit in requests
+// per second. Zero (the library default) disables rate limiting; the CLI
+// defaults to DefaultRateLimitRPS (20). When non-zero, RateLimitBurst must be
+// at least 1 (CLI default DefaultRateLimitBurst = 40).
 type ServerConfig struct {
 	ConnectionString    string
 	DefaultAdminBaseURL string
 	DefaultDatabaseURI  string
+	AllowedDBHosts      string
+	RateLimitRPS        float64
+	RateLimitBurst      int
 }
 
 // CreateServer creates MCP server.
@@ -53,19 +69,31 @@ func CreateServer(connectionString string) (*server.MCPServer, error) {
 
 // CreateServerWithConfig creates MCP server with optional default database and admin endpoints.
 func CreateServerWithConfig(config ServerConfig) (*server.MCPServer, error) {
+	allowlist, err := netguard.ParseAllowedHosts(config.AllowedDBHosts)
+	if err != nil {
+		return nil, fmt.Errorf("invalid allowed DB hosts: %w", err)
+	}
+	if err := ValidateRateLimit(config.RateLimitRPS, config.RateLimitBurst); err != nil {
+		return nil, fmt.Errorf("invalid rate limit configuration: %w", err)
+	}
+
 	if config.ConnectionString != "" {
 		if err := db.InitDB(config.ConnectionString); err != nil {
 			return nil, err
 		}
 	}
 
+	if allowlist == nil || allowlist.Len() == 0 {
+		log.Printf("WARNING: database/admin host allowlist is empty; all client-supplied target hosts are allowed. Set --allowed-db-hosts to restrict X-Database-URI and X-Admin-Base-URL targets")
+	} else {
+		log.Printf("Database/admin host allowlist enabled with %d entries", allowlist.Len())
+	}
+
 	// Create an MCP 2026-07-28 dual-era server. Lists and resource reads are
 	// served by both the modern stateless path and legacy initialize sessions.
 	// No listChanged/subscribe capabilities are advertised because the server
 	// never emits corresponding update notifications.
-	s := server.NewMCPServer(
-		"KWDB (KaiwuDB) MCP Server",
-		version.Version[1:],
+	serverOpts := []server.ServerOption{
 		server.WithResourceCapabilities(false, false),
 		server.WithPromptCapabilities(false),
 		server.WithToolCapabilities(false),
@@ -77,10 +105,19 @@ func CreateServerWithConfig(config ServerConfig) (*server.MCPServer, error) {
 		server.WithMethodCacheHints(mcp.MethodResourcesTemplatesList, cacheableListTTLMs, mcp.CacheScopePublic),
 		server.WithMethodCacheHints(mcp.MethodResourcesRead, 0, mcp.CacheScopePrivate),
 		server.WithInstructions("This server allows you to interact with KWDB (KaiwuDB) databases using SQL."),
+	}
+	if config.RateLimitRPS > 0 {
+		serverOpts = append(serverOpts, rateLimitServerOption(config.RateLimitRPS, config.RateLimitBurst))
+		log.Printf("Tool-call rate limit enabled: %g requests/second per client key, burst %d", config.RateLimitRPS, config.RateLimitBurst)
+	}
+	s := server.NewMCPServer(
+		"KWDB (KaiwuDB) MCP Server",
+		version.Version[1:],
+		serverOpts...,
 	)
 
 	// Register resources with lazy loading - don't fetch table info at startup
-	if err := registerLazyResources(s); err != nil {
+	if err := registerLazyResources(s, allowlist); err != nil {
 		return nil, err
 	}
 
@@ -91,6 +128,7 @@ func CreateServerWithConfig(config ServerConfig) (*server.MCPServer, error) {
 	tools.RegisterToolsWithConfig(s, tools.Config{
 		DefaultAdminBaseURL: config.DefaultAdminBaseURL,
 		DefaultDatabaseURI:  config.DefaultDatabaseURI,
+		AllowedDBHosts:      allowlist,
 	})
 
 	log.Println("KWDB (KaiwuDB) MCP Server initialized successfully (database connection will be established on demand)")
@@ -98,12 +136,12 @@ func CreateServerWithConfig(config ServerConfig) (*server.MCPServer, error) {
 }
 
 // registerLazyResources registers resources with lazy loading
-func registerLazyResources(s *server.MCPServer) error {
+func registerLazyResources(s *server.MCPServer, allowlist *netguard.Allowlist) error {
 	// Register basic resources
-	resources.RegisterStaticResources(s)
+	resources.RegisterStaticResourcesWithAllowlist(s, allowlist)
 
 	// Register dynamic resource templates without preloading data
-	resources.RegisterDynamicResourceTemplates(s)
+	resources.RegisterDynamicResourceTemplatesWithAllowlist(s, allowlist)
 
 	return nil
 }
@@ -190,7 +228,10 @@ func ServeHTTPWithOptions(s *server.MCPServer, addr string, opts HTTPOptions) er
 	httpOpts := []server.StreamableHTTPOption{
 		server.WithStreamableHTTPServer(baseHTTPServer),
 		server.WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
-			return ctxutil.WithDatabaseURI(ctx, r.Header.Get("X-Database-URI"))
+			ctx = ctxutil.WithDatabaseURI(ctx, r.Header.Get(netguard.HeaderDatabaseURI))
+			// Key the tool rate limiter by the direct peer IP. Forwarding
+			// headers such as X-Forwarded-For are deliberately ignored.
+			return netguard.WithClientIP(ctx, netguard.ClientIPFromRemoteAddr(r.RemoteAddr))
 		}),
 	}
 	heartbeatInterval := resolveHTTPHeartbeatInterval()

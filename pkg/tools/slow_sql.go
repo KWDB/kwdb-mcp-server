@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -611,6 +612,13 @@ func floatField(row map[string]interface{}, key string) float64 {
 // and wraps the filtered statement list in the structured MCP envelope
 // that `read-query` / `query-metrics` use (status/type/data/error shape).
 func registerQuerySlowSqlTool(s *server.MCPServer, defaultDatabaseURI string) {
+	registerQuerySlowSqlToolWithAllowlist(s, defaultDatabaseURI, nil)
+}
+
+// registerQuerySlowSqlToolWithAllowlist is registerQuerySlowSqlTool with a
+// target-host allowlist enforced on the effective client-supplied
+// X-Database-URI before any database connection is attempted.
+func registerQuerySlowSqlToolWithAllowlist(s *server.MCPServer, defaultDatabaseURI string, allowlist *netguard.Allowlist) {
 	tool := mcp.NewToolWithRawSchema(
 		"query-slow-sql",
 		"Query the KaiwuDB `/_status/statements` admin endpoint to retrieve the top slow SQL statements, optionally filtered by service latency and ranked by one of four latency/count keys.",
@@ -633,8 +641,16 @@ func registerQuerySlowSqlTool(s *server.MCPServer, defaultDatabaseURI string) {
 		// registration-time default. Without this, SQL auth fails with
 		// `pq: password authentication failed for user root`.
 		effectiveDBURI := headerURI
+		dbFromClient := false
 		if effectiveDBURI == "" || !hasUsableCredentials(effectiveDBURI) {
 			effectiveDBURI = defaultDatabaseURI
+		} else {
+			dbFromClient = true
+		}
+		if dbFromClient && effectiveDBURI != "" {
+			if err := allowlist.ValidateDatabaseURI(effectiveDBURI); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 		}
 
 		statements, err := executeSlowSQLQuery(ctx, input, effectiveDBURI)

@@ -32,7 +32,12 @@ type DBURLInfo struct {
 func ParseDBURL(dbURL string) (DBURLInfo, error) {
 	u, err := url.Parse(dbURL)
 	if err != nil {
-		return DBURLInfo{}, fmt.Errorf("invalid database URI: %w", err)
+		// Never wrap url.Error verbatim: its Error() embeds the raw input,
+		// which may contain credentials. Surface only the underlying reason.
+		if urlErr, ok := err.(*url.Error); ok && urlErr.Err != nil {
+			return DBURLInfo{}, fmt.Errorf("invalid database URI: %v", urlErr.Err)
+		}
+		return DBURLInfo{}, fmt.Errorf("invalid database URI")
 	}
 	if u.Scheme != "postgresql" {
 		return DBURLInfo{}, fmt.Errorf("unsupported scheme %q: database URI must start with postgresql://", u.Scheme)

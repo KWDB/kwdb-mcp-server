@@ -68,6 +68,25 @@ KWDB MCP Server 实现以下安全性能。
 - 验证查询结果，确保与预期的操作类型匹配。
 - 输出未授权操作的错误消息。
 
+> **无内置认证。** 本服务端不实现登录、API Key 或 Token 校验。认证与授权由前置的已认证反向代理或 API 网关负责。请勿将 `/mcp` 端点直接暴露给不可信客户端：应在网关处终止 TLS、执行认证，并限制访问服务端端口的网络来源。
+
+#### 目标主机白名单（`--allowed-db-hosts`）
+
+- 该参数接受逗号分隔的精确主机名或 `host:port` 条目，例如 `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`。主机名比较不区分大小写。仅写主机名表示允许该主机的所有端口；写 `host:port` 表示只允许该端口。IPv6 带端口时必须使用方括号（`[::1]:26257`）；不带端口的裸 IPv6 字面量按“仅主机”条目处理。
+- 白名单对所有客户端提供的目标生效：`read-query`、`write-query`、`query-metrics`、`query-slow-sql` 的 `X-Database-URI`，读取数据库 URI 的 HTTP 资源（`kwdb://product_info`、`kwdb://db_info/...`），以及 `X-Admin-Base-URL`。当未设置 `X-Admin-Base-URL` 和 `--admin-base-url`、admin URL 由客户端提供的 DSN 派生时，派生出的 admin 主机（端口 `8080`）同样会接受校验。DSN 未显式指定端口时按默认 SQL 端口 `26257` 校验；admin URL 未显式指定端口时按协议默认端口（`http` 为 `80`，`https` 为 `443`）校验。
+- 被拒绝或格式错误的客户端目标会在任何数据库或 admin 网络调用之前返回错误。错误消息只包含目标主机和端口，不会回显 DSN 凭据、userinfo 或原始连接串。
+- **运维方提供的默认配置始终受信任。** 启动连接串、单库回退 DSN（`DefaultDatabaseURI`）和 `--admin-base-url` 不参与白名单校验；白名单只限制客户端提供、或由客户端 DSN 派生的目标。
+- `--allowed-db-hosts` 为空时保持原有的“全部允许”行为，并在启动日志中输出警告。多租户或经网关对外暴露的部署应显式配置该参数。
+- 白名单按请求中的字面主机名匹配，不做 DNS 解析，也不限制已允许主机名可解析到的 IP 地址。若允许的主机名解析到内网地址，仍会被放行；因此强租户隔离应结合网络出口控制和网关策略。白名单属于纵深防御措施，不能替代认证。
+
+#### 工具调用限流（`--rate-limit-rps`、`--rate-limit-burst`）
+
+- 仅对 `tools/call` 请求限流；服务发现、资源、提示词及其他 MCP 方法不受这两个参数影响。被拒绝的调用返回 JSON-RPC 错误，且不会执行工具处理器。
+- 默认值为 `--rate-limit-rps 20`（每个 key 的持续请求速率，单位：请求/秒）和 `--rate-limit-burst 40`（令牌桶容量）。`--rate-limit-rps 0` 表示关闭限流。RPS 必须为有限非负数；RPS 大于 0 时 burst 必须至少为 1。启动时会校验非法取值并报错退出。
+- 限流按 key 分别计数。Streamable HTTP 模式使用连接的直接对端 IP（`RemoteAddr`）作为 key，**不信任** `X-Forwarded-For` 和 `X-Real-IP`。stdio、SSE 或无法获取客户端 IP 的请求共用一个桶。
+- **反向代理注意事项：** 部署在网关或反向代理之后时，直接对端通常是代理本身，因此所有客户端会共享代理 IP 对应的桶。建议在网关侧按已认证身份对每个客户端限流，或按需关闭/调高本服务端限流。不要在本服务端内解析可信代理转发头来还原客户端 IP，否则限流 key 可被伪造。
+- 被限流的调用返回 JSON-RPC 错误码 **`4290`**，消息为 `rate limit exceeded: too many tool calls`。该应用自定义错误码位于 JSON-RPC 保留范围（`-32768` 至 `-32000`）和 MCP 保留服务端错误范围（`-32020` 至 `-32099`）之外。mcp-go 默认的 `-32029` 位于保留范围内，本服务端显式覆盖 `OnDeny` 以避免输出该错误码。
+
 ![](./docs/asset/mcp-server-security.png)
 
 ### MCP Resources
@@ -374,6 +393,7 @@ KWDB MCP Server 支持以下三种传输机制：
 - HTTP 服务默认监听 `127.0.0.1:<port>`，MCP 端点为 `http://<host>:<port>/mcp`。如需从其他机器访问，必须显式传入 `--host 0.0.0.0`。若以无连接串方式启动（无状态多租户模式），客户端在每次 `read-query` / `write-query` 调用时需携带 `X-Database-URI` 请求头。
 - Streamable HTTP 端点会校验 `Origin` 请求头。未携带 `Origin` 的请求可以通过；携带 `Origin` 的请求必须与 `--allowed-origins` 配置的某个来源完全匹配，否则返回 HTTP 403。`--allowed-origins` 为空时，所有携带 `Origin` 的请求都会被拒绝。示例：`--allowed-origins http://localhost:3000,https://client.example.com`。
 - 巡检工具(`query-metrics`、`query-slow-sql`)的 Basic Auth 与 admin 端点 URL 从 `X-Database-URI` 连接串自动派生;如需覆盖派生 URL,携带 `X-Admin-Base-URL` 请求头。
+- 多租户或对外暴露的部署应使用 `--allowed-db-hosts` 限制客户端提供的目标主机（例如 `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`），并通过 `--rate-limit-rps` / `--rate-limit-burst` 调整工具调用限流。服务端没有内置认证，必须部署在已认证的网关之后。白名单、限流、直接对端 IP 作为 key 及反向代理注意事项详见[安全性](#安全性)。
 
 - **HTTPS（TLS）** 为可选：同时传入 `--tls-cert` 与 `--tls-key`（PEM 证书与私钥路径）即启用 TLS，端点为 `https://<host>:<port>/mcp`。只传其中一个会直接报错退出。TLS 由 [mcp-go](https://github.com/mark3labs/mcp-go) 的 `WithTLSCert` 提供（需 mcp-go v0.39+）。
 
@@ -390,6 +410,9 @@ KWDB MCP Server 支持以下三种传输机制：
 - `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
 - `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`；仅在确需远程访问时使用 `0.0.0.0`。
 - `--allowed-origins`：可选，逗号分隔的精确 `Origin` 允许列表（如 `http://localhost:3000,https://client.example.com`），仅对 HTTP 模式生效；为空时拒绝所有携带 `Origin` 的请求。
+- `--allowed-db-hosts`：可选，逗号分隔的精确目标主机或 `host:port` 允许列表，用于校验客户端提供的 `X-Database-URI` / `X-Admin-Base-URL` 以及由客户端 DSN 派生的 admin URL（如 `db.example.com,admin.example.com:8080,[::1]:26257`）。仅写主机名允许该主机任意端口；IPv6 带端口时必须使用方括号。为空时允许所有主机并在启动时输出警告。运维方提供的 DSN 与 `--admin-base-url` 受信任，不参与校验。
+- `--rate-limit-rps`：每个客户端 key 的 `tools/call` 持续限流速率（请求/秒），默认 `20`；`0` 表示关闭限流。对所有传输生效；HTTP 模式按直接对端 IP 作为 key。
+- `--rate-limit-burst`：每个客户端 key 的 `tools/call` 最大突发量，默认 `40`；`--rate-limit-rps` 大于 `0` 时必须至少为 `1`。
 - `--tls-cert` / `--tls-key`：可选。HTTP 模式下的 PEM 证书与私钥，须同时指定；仅在与 `-t http` 一起使用时生效。
 - `username`：连接 KWDB 数据库的用户名。
 - `password`：身份验证时使用的密码。
@@ -426,6 +449,8 @@ KWDB MCP Server 支持以下三种传输机制：
   - `http`：HTTP 模式（推荐）
 - `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
 - `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`（SSE 模式即将弃用）。
+- `--allowed-db-hosts`：可选，逗号分隔的精确目标主机 / `host:port` 允许列表，用于校验客户端提供的 `X-Database-URI` 与 `X-Admin-Base-URL` 目标；为空时允许所有主机（启动时输出警告）。详见[安全性](#安全性)。
+- `--rate-limit-rps` / `--rate-limit-burst`：每个客户端 key 的 `tools/call` 限流，默认分别为 `20` 和 `40`；RPS 为 `0` 时关闭。SSE 没有每客户端的 HTTP key，因此所有 SSE 调用共用一个桶。详见[安全性](#安全性)。
 - `username`：连接 KWDB 数据库的用户名。
 - `password`：身份验证时使用的密码。
 - `hostname`：KWDB 数据库的 IP 地址。

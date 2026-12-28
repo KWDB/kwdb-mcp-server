@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -188,13 +189,54 @@ func executeMetricsQuery(
 	flagAdmin string,
 	dbURL string,
 ) (any, error) {
+	return executeMetricsQueryWithGuard(ctx, input, headerAdmin, flagAdmin, dbURL, false, nil)
+}
+
+// executeMetricsQueryWithGuard is executeMetricsQuery plus the tenant
+// target guard. dbFromClient reports whether dbURL came from a
+// client-supplied X-Database-URI header rather than an operator default.
+// When allowlist is non-nil:
+//   - a client-supplied dbURL is checked against the allowlist before any
+//     network activity;
+//   - a client-supplied admin URL (X-Admin-Base-URL, or an admin URL
+//     derived from the client DSN when no flag/header admin URL is given)
+//     is checked after resolution.
+//
+// Operator-provided defaults (--admin-base-url and the trusted startup/
+// fallback DSN) are never checked.
+func executeMetricsQueryWithGuard(
+	ctx context.Context,
+	input metricsInput,
+	headerAdmin string,
+	flagAdmin string,
+	dbURL string,
+	dbFromClient bool,
+	allowlist *netguard.Allowlist,
+) (any, error) {
 	if err := validateMetricsInput(input); err != nil {
 		return nil, err
+	}
+
+	if dbFromClient && dbURL != "" {
+		if err := allowlist.ValidateDatabaseURI(dbURL); err != nil {
+			return nil, err
+		}
 	}
 
 	adminBaseURL, adminURLIsTLS, err := resolveAdminBaseURL(headerAdmin, flagAdmin, dbURL)
 	if err != nil {
 		return nil, err
+	}
+
+	adminFromClient := strings.TrimSpace(headerAdmin) != ""
+	if !adminFromClient && strings.TrimSpace(flagAdmin) == "" && dbFromClient && dbURL != "" {
+		// The admin URL was derived from the client-supplied DSN.
+		adminFromClient = true
+	}
+	if adminFromClient {
+		if err := allowlist.ValidateAdminBaseURL(adminBaseURL); err != nil {
+			return nil, err
+		}
 	}
 
 	// dbURL may be empty (the caller passed an explicit header/flag admin
@@ -297,6 +339,12 @@ func buildQueryMetricsRequest(input metricsInput) (tsQueryRequest, error) {
 // Admin endpoints that redirect HTTP→HTTPS require Basic Auth, and the
 // credentials come from this DSN.
 func registerQueryMetricsTool(s *server.MCPServer, defaultAdminBaseURL, defaultDatabaseURI string) {
+	registerQueryMetricsToolWithAllowlist(s, defaultAdminBaseURL, defaultDatabaseURI, nil)
+}
+
+// registerQueryMetricsToolWithAllowlist is registerQueryMetricsTool with a
+// target-host allowlist enforced on client-supplied DSNs and admin URLs.
+func registerQueryMetricsToolWithAllowlist(s *server.MCPServer, defaultAdminBaseURL, defaultDatabaseURI string, allowlist *netguard.Allowlist) {
 	tool := mcp.NewToolWithRawSchema(
 		"query-metrics",
 		"Query KWDB runtime inspection metrics through the admin /ts/query API using a closed set of metric names and millisecond timestamps.",
@@ -323,15 +371,18 @@ func registerQueryMetricsTool(s *server.MCPServer, defaultAdminBaseURL, defaultD
 		// redirects HTTP→HTTPS and demands Basic Auth. Fall back whenever
 		// the header URI either is missing or parses to empty credentials.
 		effectiveDBURI := headerURI
+		dbFromClient := false
 		if effectiveDBURI == "" || !hasUsableCredentials(effectiveDBURI) {
 			effectiveDBURI = defaultDatabaseURI
+		} else {
+			dbFromClient = true
 		}
 
 		// resolveAdminBaseURL inside admin.go enforces the priority
 		// header → flag → DB URL derivation; pass both tiers through and
 		// let the resolver pick. Multi-tenant callers set headerAdmin to
 		// override the registration-time default without a restart.
-		result, err := executeMetricsQuery(ctx, input, headerAdmin, defaultAdminBaseURL, effectiveDBURI)
+		result, err := executeMetricsQueryWithGuard(ctx, input, headerAdmin, defaultAdminBaseURL, effectiveDBURI, dbFromClient, allowlist)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("Metrics query failed", err), nil
 		}

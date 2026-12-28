@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +57,7 @@ func resolveAdminBaseURL(headerValue, flagValue, dbURL string) (string, bool, er
 	if isTLS {
 		scheme = "https"
 	}
-	return fmt.Sprintf("%s://%s:%d", scheme, info.Host, defaultAdminPort), isTLS, nil
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(info.Host, strconv.Itoa(defaultAdminPort))), isTLS, nil
 }
 
 // adminURLIsHTTPS reports whether the resolved admin URL uses the https
