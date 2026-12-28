@@ -17,7 +17,7 @@ func TestToolsAdvertiseAccurateAnnotations(t *testing.T) {
 		openWorld   bool
 	}
 	want := map[string]expected{
-		"read-query":     {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"read-query":     {readOnly: false, destructive: true, idempotent: false, openWorld: true},
 		"write-query":    {readOnly: false, destructive: true, idempotent: false, openWorld: true},
 		"query-metrics":  {readOnly: true, destructive: false, idempotent: true, openWorld: true},
 		"query-slow-sql": {readOnly: true, destructive: false, idempotent: true, openWorld: true},

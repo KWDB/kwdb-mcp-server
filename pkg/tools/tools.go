@@ -82,7 +82,7 @@ func readOnlyToolAnnotations() mcp.ToolAnnotation {
 	}
 }
 
-func writeToolAnnotations() mcp.ToolAnnotation {
+func mutatingToolAnnotations() mcp.ToolAnnotation {
 	return mcp.ToolAnnotation{
 		ReadOnlyHint:    mcp.ToBoolPtr(false),
 		DestructiveHint: mcp.ToBoolPtr(true),
@@ -105,7 +105,11 @@ func registerReadQueryTool(s *server.MCPServer) {
 			mcp.Required(),
 			mcp.Description("SQL query to execute. Only read operations like SELECT, SHOW, EXPLAIN are allowed."),
 		),
-		mcp.WithToolAnnotation(readOnlyToolAnnotations()),
+		// read-query is intended to be read-only, but ClassifyQuery only checks
+		// the leading keyword, so stacked statements or data-modifying CTEs can
+		// still mutate data. Do not advertise readOnlyHint until that is
+		// enforced at the database boundary.
+		mcp.WithToolAnnotation(mutatingToolAnnotations()),
 		mcp.WithRawOutputSchema(json.RawMessage(validOutputSchema)),
 	)
 
@@ -191,7 +195,7 @@ func registerWriteQueryTool(s *server.MCPServer) {
 			mcp.Required(),
 			mcp.Description("SQL query to execute. Supports all write operations including INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, etc."),
 		),
-		mcp.WithToolAnnotation(writeToolAnnotations()),
+		mcp.WithToolAnnotation(mutatingToolAnnotations()),
 		mcp.WithRawOutputSchema(json.RawMessage(validOutputSchema)),
 	)
 

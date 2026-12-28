@@ -93,8 +93,8 @@ func TestRegisterResources(t *testing.T) {
 	if !ok {
 		t.Fatalf("templated resources/read returned no error: %#v", responses[3])
 	}
-	if code, _ := readError["code"].(float64); code == -32002 {
-		t.Fatalf("templated resources/read fell through to -32002 instead of matching the template: %#v", readError)
+	if code, _ := readError["code"].(float64); code != -32603 {
+		t.Fatalf("templated resources/read error code = %v, want -32603: %#v", code, readError)
 	}
 	message, _ := readError["message"].(string)
 	if !strings.Contains(message, "failed to get table schema") {
