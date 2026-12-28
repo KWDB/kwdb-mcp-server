@@ -95,19 +95,45 @@ func TestAdminRequestErrorsRedactURLSecrets(t *testing.T) {
 	host := strings.TrimPrefix(srv.URL, "http://")
 	srv.Close()
 
-	target := "http://apikey-token-123@" + host + "/path-token-xyz/base?token=query-secret#fragment-secret"
-	_, _, err := doAdminRequest(context.Background(), http.MethodPost, target, []byte(`{}`), "", "", false)
-	if err == nil {
-		t.Fatal("doAdminRequest to closed server succeeded, want error")
+	const (
+		usernameToken = "admin-user-token"
+		adminPassword = "admin-url-secret-123"
+		queryToken    = "admin-query-token"
+		pathToken     = "admin-path-token"
+		fragmentToken = "admin-fragment-token"
+	)
+	cases := []struct {
+		name    string
+		target  string
+		secrets []string
+	}{
+		{
+			name:    "username-only userinfo",
+			target:  "http://" + usernameToken + "@" + host + "/" + pathToken + "/base?token=" + queryToken + "#" + fragmentToken,
+			secrets: []string{usernameToken, queryToken, pathToken, fragmentToken},
+		},
+		{
+			name:    "username and password userinfo",
+			target:  "http://alice:" + adminPassword + "@" + host + "/" + pathToken + "/base?token=" + queryToken + "#" + fragmentToken,
+			secrets: []string{"alice", adminPassword, queryToken, pathToken, fragmentToken},
+		},
 	}
-	message := err.Error()
-	if !strings.HasPrefix(message, "admin request failed: ") {
-		t.Fatalf("error = %q, want admin request failure", message)
-	}
-	for _, secret := range []string{"apikey-token-123", "query-secret", "path-token-xyz", "fragment-secret"} {
-		if strings.Contains(message, secret) {
-			t.Errorf("admin request error leaked %q: %s", secret, message)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := doAdminRequest(context.Background(), http.MethodPost, tc.target, []byte(`{}`), "", "", false)
+			if err == nil {
+				t.Fatal("doAdminRequest to closed server succeeded, want error")
+			}
+			message := err.Error()
+			if !strings.HasPrefix(message, "admin request failed: ") {
+				t.Fatalf("error = %q, want admin request failure", message)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(message, secret) {
+					t.Errorf("admin request error leaked %q: %s", secret, message)
+				}
+			}
+		})
 	}
 }
 

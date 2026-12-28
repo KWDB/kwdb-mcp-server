@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -255,31 +256,56 @@ func sanitizeAdminRequestError(rawURL string, err error) error {
 	if err == nil {
 		return nil
 	}
-	message := err.Error()
 	parsed, parseErr := neturl.Parse(rawURL)
-	safeURL := rawURL
+	safeURL := "admin endpoint"
 	if parseErr == nil {
 		// Keep only scheme and host so path/query/fragment tokens cannot leak.
 		clean := neturl.URL{Scheme: parsed.Scheme, Host: parsed.Host}
 		safeURL = clean.String()
-		message = strings.ReplaceAll(message, parsed.Redacted(), safeURL)
 	}
-	message = strings.ReplaceAll(message, rawURL, safeURL)
-	if parseErr == nil {
-		if parsed.User != nil {
-			username := parsed.User.Username()
-			password, _ := parsed.User.Password()
-			for _, secret := range []string{parsed.User.String(), username, password} {
-				if secret != "" {
-					message = strings.ReplaceAll(message, secret, "[REDACTED]")
-				}
+
+	var urlErr *neturl.Error
+	if errors.As(err, &urlErr) {
+		detail := "request failed"
+		if urlErr.Err != nil {
+			detail = scrubAdminErrorText(urlErr.Err.Error(), rawURL, parsed, parseErr, safeURL)
+		}
+		op := urlErr.Op
+		if op == "" {
+			op = "request"
+		}
+		return fmt.Errorf("admin request failed: %s %s: %s", op, safeURL, detail)
+	}
+	return fmt.Errorf("admin request failed: %s", scrubAdminErrorText(err.Error(), rawURL, parsed, parseErr, safeURL))
+}
+
+// scrubAdminErrorText replaces a URL, URL userinfo, query, path, and fragment
+// that may appear in a transport error before it is returned to a client.
+func scrubAdminErrorText(message, rawURL string, parsed *neturl.URL, parseErr error, safeURL string) string {
+	for _, target := range []string{rawURL, safeURL} {
+		if target != "" && target != safeURL {
+			message = strings.ReplaceAll(message, target, safeURL)
+		}
+	}
+	if parseErr != nil || parsed == nil {
+		return message
+	}
+	message = strings.ReplaceAll(message, parsed.Redacted(), safeURL)
+	if parsed.User != nil {
+		username := parsed.User.Username()
+		password, _ := parsed.User.Password()
+		for _, secret := range []string{parsed.User.String(), username, password} {
+			if secret != "" {
+				message = strings.ReplaceAll(message, secret, "[REDACTED]")
 			}
 		}
-		if parsed.RawQuery != "" {
-			message = strings.ReplaceAll(message, parsed.RawQuery, "[REDACTED]")
+	}
+	for _, sensitive := range []string{parsed.RawQuery, parsed.Fragment, strings.TrimPrefix(parsed.EscapedPath(), "/")} {
+		if sensitive != "" {
+			message = strings.ReplaceAll(message, sensitive, "[REDACTED]")
 		}
 	}
-	return fmt.Errorf("admin request failed: %s", message)
+	return message
 }
 
 // truncateAdminErrorBody returns at most the first adminErrorBodyLimit bytes
