@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -39,33 +40,27 @@ func TestHTTPAnnouncementChannelEmitsHeartbeat(t *testing.T) {
 	baseURL := waitForHTTPServer(t, addr)
 	httpURL := baseURL + "/mcp"
 
-	httpTransport, err := transport.NewStreamableHTTP(httpURL)
-	if err != nil {
-		t.Fatalf("NewStreamableHTTP: %v", err)
+	initBody := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "http-heartbeat-test", "version": "1.0.0"},
+		},
 	}
-
-	c := client.NewClient(httpTransport)
-	t.Cleanup(func() {
-		_ = c.Close()
-	})
-
-	initReq := mcp.InitializeRequest{}
-	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-	initReq.Params.ClientInfo = mcp.Implementation{
-		Name:    "http-heartbeat-test",
-		Version: "1.0.0",
+	status, headers, initResponse := postJSONRPC(t, httpURL, initBody, nil)
+	if status != http.StatusOK {
+		t.Fatalf("legacy initialize status = %d: %#v", status, initResponse)
 	}
-
-	initCtx, initCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer initCancel()
-
-	if _, err := c.Initialize(initCtx, initReq); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-
-	sessionID := httpTransport.GetSessionId()
+	sessionID := headers.Get("Mcp-Session-Id")
 	if sessionID == "" {
 		t.Fatal("expected session ID after initialize")
+	}
+	protocolVersion, _ := rpcResult(t, initResponse)["protocolVersion"].(string)
+	if protocolVersion == "" {
+		t.Fatalf("legacy initialize returned no protocolVersion: %#v", initResponse)
 	}
 
 	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -77,7 +72,7 @@ func TestHTTPAnnouncementChannelEmitsHeartbeat(t *testing.T) {
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Mcp-Session-Id", sessionID)
-	req.Header.Set("Mcp-Protocol-Version", mcp.LATEST_PROTOCOL_VERSION)
+	req.Header.Set("MCP-Protocol-Version", protocolVersion)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -112,6 +107,7 @@ func TestHTTPHeartbeatResponsesAreNotMisclassifiedAsSampling(t *testing.T) {
 
 	var serverLogs testLogger
 	var httpErrLogs bytes.Buffer
+	serverLogger := slog.New(slog.NewTextHandler(&serverLogs, nil))
 
 	baseHTTPServer := &http.Server{
 		Addr:              addr,
@@ -124,7 +120,7 @@ func TestHTTPHeartbeatResponsesAreNotMisclassifiedAsSampling(t *testing.T) {
 		s,
 		mcpserver.WithStreamableHTTPServer(baseHTTPServer),
 		mcpserver.WithHeartbeatInterval(50*time.Millisecond),
-		mcpserver.WithLogger(&serverLogs),
+		mcpserver.WithStreamableHTTPLogger(serverLogger),
 	)
 
 	mux := http.NewServeMux()
@@ -222,6 +218,12 @@ func (l *testLogger) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.String()
+}
+
+func (l *testLogger) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
 }
 
 type requestSpyRoundTripper struct {

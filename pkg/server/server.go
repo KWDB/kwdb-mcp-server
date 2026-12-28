@@ -15,12 +15,14 @@ import (
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/resources"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/tools"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/version"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
 const (
 	defaultHTTPHeartbeatInterval = 25 * time.Second
 	httpHeartbeatIntervalEnvKey  = "KWDB_HTTP_HEARTBEAT_INTERVAL"
+	cacheableListTTLMs           = int64(5 * 60 * 1000)
 )
 
 // ServerConfig controls database and admin endpoint defaults used by the server.
@@ -57,14 +59,23 @@ func CreateServerWithConfig(config ServerConfig) (*server.MCPServer, error) {
 		}
 	}
 
-	// Create MCP server with capabilities
+	// Create an MCP 2026-07-28 dual-era server. Lists and resource reads are
+	// served by both the modern stateless path and legacy initialize sessions.
+	// No listChanged/subscribe capabilities are advertised because the server
+	// never emits corresponding update notifications.
 	s := server.NewMCPServer(
 		"KWDB (KaiwuDB) MCP Server",
 		version.Version[1:],
-		server.WithResourceCapabilities(true, true),
-		server.WithPromptCapabilities(true),
-		server.WithToolCapabilities(true),
-		server.WithLogging(),
+		server.WithResourceCapabilities(false, false),
+		server.WithPromptCapabilities(false),
+		server.WithToolCapabilities(false),
+		server.WithCacheHints(0, mcp.CacheScopePrivate),
+		server.WithMethodCacheHints(mcp.MethodServerDiscover, cacheableListTTLMs, mcp.CacheScopePublic),
+		server.WithMethodCacheHints(mcp.MethodToolsList, cacheableListTTLMs, mcp.CacheScopePublic),
+		server.WithMethodCacheHints(mcp.MethodPromptsList, cacheableListTTLMs, mcp.CacheScopePublic),
+		server.WithMethodCacheHints(mcp.MethodResourcesList, cacheableListTTLMs, mcp.CacheScopePublic),
+		server.WithMethodCacheHints(mcp.MethodResourcesTemplatesList, cacheableListTTLMs, mcp.CacheScopePublic),
+		server.WithMethodCacheHints(mcp.MethodResourcesRead, 0, mcp.CacheScopePrivate),
 		server.WithInstructions("This server allows you to interact with KWDB (KaiwuDB) databases using SQL."),
 	)
 
