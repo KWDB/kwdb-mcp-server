@@ -47,6 +47,7 @@ The core process of the KWDB MCP Server consists of the following components:
       }
     }
     ```
+    For an unmatched resource URI, MCP 2026-07-28 requests return `-32602`; legacy `initialize` sessions on the same endpoint keep `-32002` for backwards compatibility. Registered handlers that fail internally return `-32603`.
     Or internal processing errors:
     ```json
     {
