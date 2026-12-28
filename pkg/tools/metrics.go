@@ -302,6 +302,7 @@ func registerQueryMetricsTool(s *server.MCPServer, defaultAdminBaseURL, defaultD
 		"Query KWDB runtime inspection metrics through the admin /ts/query API using a closed set of metric names and millisecond timestamps.",
 		json.RawMessage(queryMetricsInputSchema),
 	)
+	tool.Annotations = readOnlyToolAnnotations()
 	tool.RawOutputSchema = json.RawMessage(validOutputSchema)
 
 	s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
