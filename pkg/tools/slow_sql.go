@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -446,7 +447,7 @@ func executeSlowSQLQuery(
 	if err := validateSlowSQLInput(input); err != nil {
 		return nil, err
 	}
-	if err := requireDBTarget(ctx); err != nil {
+	if err := ctxutil.RequireDatabase(ctx); err != nil {
 		return nil, err
 	}
 	normalized := applySlowSQLDefaults(input)
@@ -599,7 +600,7 @@ func registerQuerySlowSqlToolWithAllowlist(s *server.MCPServer, _ string, _ *net
 
 		// The target is bound to the request context by the transport layer.
 		// Never read raw target headers or fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 

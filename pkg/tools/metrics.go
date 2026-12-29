@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -194,7 +195,8 @@ func executeMetricsQuery(ctx context.Context, input metricsInput) (any, error) {
 	// malformed origin, missing HTTPS credentials) before any request leaves
 	// the process. It also enforces TLS verification, no redirects, no proxy,
 	// no Basic Auth over plain HTTP, response bounds, and sanitized errors.
-	_, rawBody, err := doAdminRequest(ctx, ctxutil.Target(ctx), http.MethodPost, adminTSQueryPath, payload)
+	t := ctxutil.Target(ctx)
+	_, rawBody, err := doAdminRequest(ctx, t, http.MethodPost, adminTSQueryPath, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +204,9 @@ func executeMetricsQuery(ctx context.Context, input metricsInput) (any, error) {
 	// a typed nil to any would leak a non-nil interface value, so unwrap
 	// the error path explicitly to keep the success/error contract clean.
 	resp, err := parseAdminResponse(rawBody)
+	if errors.Is(err, errAdminAuth) && strings.HasPrefix(t.AdminURL, "http://") {
+		return nil, fmt.Errorf("%w: HTTP admin requests never send credentials; configure a trusted HTTPS admin endpoint for authenticated metrics", err)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -92,6 +92,36 @@ func TestAllowlistEndToEndHTTP(t *testing.T) {
 	}
 }
 
+func TestFixedTargetsAndProxyHost(t *testing.T) {
+	for _, hosts := range []string{"other.example.org", "https://db.example.org"} {
+		if s, err := CreateServerWithConfig(ServerConfig{ConnectionString: testFixedDSN, AllowedDBHosts: hosts}); err == nil {
+			_ = s.Close()
+			t.Fatal("expected fixed target list mismatch or invalid list to reject startup")
+		}
+	}
+	s, err := CreateServerWithConfig(ServerConfig{ConnectionString: testFixedDSN, AllowedDBHosts: "db.example.org:26257"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	h, shutdown, err := networkHandler(s, "127.0.0.1:0", HTTPOptions{AuthTokenFile: testTokenFile(t), AllowedHosts: []string{"mcp.example.org"}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown()
+	for host, want := range map[string]int{"mcp.example.org": 200, "localhost": 403} {
+		req := httptest.NewRequest("POST", "http://"+host+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proxy-test","version":"1"}}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", testBearer)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("Host %s: got %d, want %d", host, w.Code, want)
+		}
+	}
+}
+
 func TestNetworkAuthentication(t *testing.T) {
 	for _, sse := range []bool{false, true} {
 		base := startAuthenticatedServer(t, ServerConfig{ConnectionString: testFixedDSN}, sse)

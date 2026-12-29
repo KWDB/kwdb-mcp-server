@@ -23,17 +23,6 @@ var (
 	resourceGetTableExampleQueries = db.GetTableExampleQueriesWithContext
 )
 
-// requireDBTarget rejects DB-backed resource reads that do not carry an
-// approved request-scoped database target. Missing targets are never
-// satisfied from raw headers, a default pool, or process-wide configuration.
-func requireDBTarget(ctx context.Context) error {
-	target := ctxutil.Target(ctx)
-	if target == nil || target.DSN == "" {
-		return fmt.Errorf("missing database target: an approved database target is required for this request")
-	}
-	return nil
-}
-
 // RegisterStaticResources registers static resources. Product information is
 // the only concrete resource; it is backed by the request-scoped database
 // target when read.
@@ -96,7 +85,7 @@ func registerKWDBProductInfo(s *server.MCPServer) {
 	s.AddResource(kwdbInfoResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 		// Product information is read from the database target bound to this
 		// request. Never fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return nil, fmt.Errorf("failed to retrieve KWDB product information: %w", err)
 		}
 
@@ -182,7 +171,7 @@ func registerDBInfoResourceTemplate(s *server.MCPServer, _ *netguard.Allowlist) 
 
 		// Database metadata is read from the database target bound to this
 		// request. Never fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
 		}
 
@@ -238,7 +227,7 @@ func registerTableResourceTemplate(s *server.MCPServer) {
 
 		// Every lookup below reads from the same request-scoped database
 		// target. Never fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return nil, fmt.Errorf("failed to get table schema for '%s': %w", tableName, err)
 		}
 

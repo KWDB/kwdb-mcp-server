@@ -38,6 +38,7 @@ id: troubleshooting_en
 
 ## Metrics (`query-metrics`) and the Admin Endpoint
 
+- **SQL works but metrics report `admin authentication failed`**: passwordless SQL does not imply anonymous admin access. HTTP 200 can still carry application code `-1`. `allowPlainAdmin` permits a connection, not access to protected metrics. HTTP never carries credentials. Configure an approved HTTPS admin origin, trusted roots and matching credentials instead. This is distinct from an MCP 401.
 - `query-metrics` calls admin `/restapi/ts/query`. `query-slow-sql` is only a SQL `SELECT` over `kwdb_internal.node_statement_statistics` and does **not** use the admin endpoint or admin credentials, so an admin configuration problem should not break slow SQL queries.
 - **Fixed HTTPS admin missing credentials**: provide either `--admin-credentials-file` or `--admin-use-db-credentials`; they are mutually exclusive. Without either, the server still starts, but `query-metrics` returns a missing-credentials error and sends no anonymous or fallback HTTPS request. SQL and slow SQL are unaffected.
 - **Invalid fixed-mode credentials file**: it must be a UTF-8 JSON object with exactly two non-empty string fields, `username` and `password`; duplicate keys, unknown keys, wrong types, empty values, or trailing content are rejected. Errors do not echo file contents.

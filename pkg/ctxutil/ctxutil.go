@@ -3,6 +3,7 @@ package ctxutil
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 )
 
 // Resolved contains only the credentials and destinations approved for this call.
@@ -14,6 +15,14 @@ type Resolved struct {
 }
 
 type targetKey struct{}
+
+// RequireDatabase applies the same rule to every database-backed MCP method.
+func RequireDatabase(ctx context.Context) error {
+	if t := Target(ctx); t == nil || t.DSN == "" {
+		return errors.New("missing database target: an approved database target is required for this request")
+	}
+	return nil
+}
 
 // WithTarget binds an immutable, policy-approved target to this request only.
 func WithTarget(ctx context.Context, t *Resolved) context.Context {

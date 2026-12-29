@@ -55,16 +55,6 @@ var (
 	promptDatabaseInfo = db.GetDatabaseInfoByNameWithContext
 )
 
-// requirePromptDBTarget rejects dynamic prompt expansions that need database
-// data when the request has no approved database target.
-func requirePromptDBTarget(ctx context.Context) error {
-	target := ctxutil.Target(ctx)
-	if target == nil || target.DSN == "" {
-		return fmt.Errorf("missing database target: an approved database target is required for this prompt")
-	}
-	return nil
-}
-
 // init function loads all Markdown files when the package is imported
 func init() {
 	var err error
@@ -240,7 +230,7 @@ func registerSyntaxGuidePrompt(s *server.MCPServer) {
 		// any database target. Dynamic expansions that need database data use
 		// the request-scoped target for every lookup.
 		if table != "" || database != "" {
-			if err := requirePromptDBTarget(ctx); err != nil {
+			if err := ctxutil.RequireDatabase(ctx); err != nil {
 				return nil, err
 			}
 		}

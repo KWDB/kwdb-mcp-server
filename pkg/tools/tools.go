@@ -31,17 +31,6 @@ type Config struct {
 	AllowedDBHosts      *netguard.Allowlist
 }
 
-// requireDBTarget rejects SQL tool calls that do not carry an approved
-// request-scoped database target. Missing targets are never satisfied from a
-// raw header, a default pool, or process-wide configuration.
-func requireDBTarget(ctx context.Context) error {
-	target := ctxutil.Target(ctx)
-	if target == nil || target.DSN == "" {
-		return fmt.Errorf("missing database target: an approved database target is required for this request")
-	}
-	return nil
-}
-
 // RegisterTools registers all tools with the MCP server
 func RegisterTools(s *server.MCPServer) {
 	RegisterToolsWithConfig(s, Config{})
@@ -125,7 +114,7 @@ func registerReadQueryToolWithAllowlist(s *server.MCPServer, _ *netguard.Allowli
 
 		// The target is bound to the request context by the transport layer.
 		// Never read raw target headers or fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
@@ -207,7 +196,7 @@ func registerWriteQueryToolWithAllowlist(s *server.MCPServer, _ *netguard.Allowl
 
 		// The target is bound to the request context by the transport layer.
 		// Never read raw target headers or fall back to a default connection.
-		if err := requireDBTarget(ctx); err != nil {
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 

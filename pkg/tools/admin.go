@@ -25,6 +25,8 @@ import (
 // caller can never steer the request to a custom path.
 const adminTSQueryPath = "/restapi/ts/query"
 
+var errAdminAuth = errors.New("admin authentication failed")
+
 // adminRequestTimeout bounds a single admin REST call end to end (connect,
 // TLS handshake, send, receive). No retries are performed: a failed call is
 // surfaced to the caller, which decides whether to try again.
@@ -186,7 +188,7 @@ func parseAdminResponse(body []byte) (*AdminResponse, error) {
 	case resp.Code == 0:
 		return resp, nil
 	case resp.Code == -1:
-		return nil, errors.New("admin authentication failed")
+		return nil, errAdminAuth
 	default:
 		return nil, fmt.Errorf("admin API error: code=%d", resp.Code)
 	}

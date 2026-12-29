@@ -38,6 +38,7 @@ id: troubleshooting
 
 ## 指标查询（query-metrics）与 admin 端点
 
+- **SQL 可用但指标返回 `admin authentication failed`**：SQL 无密码不代表 admin REST 允许匿名读取。即使 HTTP 状态是 200，业务码 `-1` 也会使工具失败。明文 HTTP 不发送凭据，`allowPlainAdmin` 只允许连接，并不授予查询权限。若服务要求认证，请配置已批准的 HTTPS 地址、信任根及匹配的巡检凭据；不要把密码加到 HTTP 地址中。此错误与 MCP 入口的 401 不同。
 - `query-metrics` 调用 admin `/restapi/ts/query`；`query-slow-sql` 只是对 `kwdb_internal.node_statement_statistics` 的 SQL SELECT，**不使用 admin 端点或 admin 凭据**，因此 admin 配置错误不会影响慢 SQL 查询。
 - **固定模式 HTTPS admin 缺少凭据**：需要 `--admin-credentials-file` 或显式 `--admin-use-db-credentials` 之一；两者互斥。都不配置时服务仍可启动，但 `query-metrics` 会返回缺少凭据错误，不会发送匿名或回退的 HTTPS 请求。SQL 与慢 SQL 不受影响。
 - **固定模式凭据文件格式错误**：文件必须是 UTF-8 JSON 对象，且只包含非空字符串字段 `username` 和 `password`；重复键、未知键、错误类型、空值或尾部内容都会被拒绝。错误信息不会回显文件内容。
