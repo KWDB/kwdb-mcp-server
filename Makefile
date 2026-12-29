@@ -1,10 +1,13 @@
-.PHONY: build run run-http run-http-request run-sse clean deps install test test-integration test-sse-integration test-http-integration
+.PHONY: build run run-http run-http-request run-sse clean deps install test test-stdio-integration test-sse-integration test-http-integration release
 
 # Build the application
 build:
-	go build -o bin/kwdb-mcp-server ./cmd/kwdb-mcp-server
+	go build -mod=vendor -trimpath -o bin/kwdb-mcp-server ./cmd/kwdb-mcp-server
 
-# Example P0 local settings. Override on the command line, for example:
+release:
+	bash ./release.sh
+
+# Example local settings. Override on the command line, for example:
 #   make run-http DSN_FILE=/path/to/kwdb.dsn AUTH_TOKEN_FILE=/path/to/mcp.token
 HOST ?= 127.0.0.1
 PORT ?= 8080
@@ -72,16 +75,16 @@ run-sse: build
 clean:
 	rm -rf bin/
 
-# Install dependencies
+# Dependency maintenance only; a normal build uses vendor/.
 deps:
-	go mod tidy 
+	go mod tidy
 
 install:
 	cp bin/kwdb-mcp-server /usr/local/bin/kwdb-mcp-server
 
 # Run all unit tests
 test:
-	go test -v ./pkg/... ./cmd/...
+	go test -mod=vendor -v ./pkg/... ./cmd/...
 
 # Run integration tests
 test-stdio-integration:

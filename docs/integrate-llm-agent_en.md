@@ -14,7 +14,7 @@ The KWDB MCP Server works with any LLM Agent that supports the MCP protocol. For
 **Security prerequisites (HTTP/SSE)**
 
 - Every HTTP/SSE request must include `Authorization: Bearer <token>`. Supply the token file with `--auth-token-file`, or set `KWDB_MCP_AUTH_TOKEN_FILE` when that flag is omitted.
-- The token file must have permissions `0400`, `0600`, `0440`, or `0640` and contain one line of at least 43 printable characters (the base64 encoding of 32 random bytes). Generate one with `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token` and run `chmod 0400 /run/secrets/mcp.token`.
+- The token file must have permissions `0400`, `0600`, `0440`, or `0640` and contain one line of at least 43 printable characters (the base64 encoding of 32 random bytes). Generate one with `(umask 077; set -C; openssl rand -base64 32 > /run/secrets/mcp.token)` and run `chmod 0400 /run/secrets/mcp.token`.
 - A non-loopback listener requires `--tls-cert`, `--tls-key`, and `--allowed-hosts`. Plain HTTP is accepted only on loopback addresses (`127.0.0.1`, `::1`). See [Security in the README](../README.md#security).
 
 ## Prerequisites
@@ -37,15 +37,19 @@ stdio supports only fixed target mode and does not use an HTTP token. Prefer `--
 3. Add and save the configuration. Example:
 
     ```json
-    "mcpServers": {
-      "kwdb-server": {
-        "command": "/path/to/bin/kwdb-mcp-server",
-        "args": [
-          "-t", "stdio",
-          "--dsn-file", "/path/to/kwdb.dsn"
-        ],
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server": {
+          "command": "/absolute/path/to/kwdb-mcp-server",
+          "args": [
+            "-t",
+            "stdio",
+            "--dsn-file",
+            "/path/to/kwdb.dsn"
+          ],
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
@@ -66,7 +70,7 @@ stdio supports only fixed target mode and does not use an HTTP token. Prefer `--
 1. Start the server. The following loopback fixed-mode example uses plain HTTP (allowed only on loopback) with a required Bearer token:
 
     ```bash
-    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+    ./kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
       --auth-token-file /run/secrets/mcp.token \
       --allowed-hosts localhost,127.0.0.1 \
       --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
@@ -77,7 +81,7 @@ stdio supports only fixed target mode and does not use an HTTP token. Prefer `--
     A non-loopback deployment must configure TLS and exact `--allowed-hosts`, for example:
 
     ```bash
-    ./bin/kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
+    ./kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
       --tls-cert /etc/kwdb-mcp/server.crt --tls-key /run/secrets/server.key \
       --allowed-hosts mcp.example.com \
       --auth-token-file /run/secrets/mcp.token \
@@ -89,14 +93,16 @@ stdio supports only fixed target mode and does not use an HTTP token. Prefer `--
 2. Add the connection in Cline. The client must send the token in an HTTP header, never in the URL or tool arguments:
 
     ```json
-    "mcpServers": {
-      "kwdb-server-http": {
-        "url": "http://127.0.0.1:8080/mcp",
-        "headers": {
-          "Authorization": "Bearer <mcp-token>"
-        },
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server-http": {
+          "url": "http://127.0.0.1:8080/mcp",
+          "headers": {
+            "Authorization": "Bearer <mcp-token>"
+          },
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
@@ -112,7 +118,7 @@ stdio supports only fixed target mode and does not use an HTTP token. Prefer `--
 Request mode accepts no startup DSN. It is intended for trusted callers that supply the target in each HTTP request. Start it with the default `allowlist` authorization:
 
 ```bash
-./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+./kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
   --auth-token-file /run/secrets/mcp.token \
   --allowed-hosts localhost,127.0.0.1 \
   --target-mode request --target-authorization allowlist \
@@ -144,7 +150,7 @@ Fixed mode sends only the first header. Request mode sends the second and third 
 1. Start standalone SSE (loopback example):
 
     ```bash
-    ./bin/kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
+    ./kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
       --auth-token-file /run/secrets/mcp.token \
       --allowed-hosts localhost,127.0.0.1 \
       --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
@@ -155,21 +161,23 @@ Fixed mode sends only the first header. Request mode sends the second and third 
 2. Configure the SSE endpoint and auth header in Cline:
 
     ```json
-    "mcpServers": {
-      "kwdb-server-sse": {
-        "url": "http://127.0.0.1:8080/sse",
-        "headers": {
-          "Authorization": "Bearer <mcp-token>"
-        },
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server-sse": {
+          "url": "http://127.0.0.1:8080/sse",
+          "headers": {
+            "Authorization": "Bearer <mcp-token>"
+          },
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
 
     - The stream endpoint is `/sse`. The message endpoint is advertised as the same-origin relative path `/message` (no `BASE_URL` setting is used). Clients must send `Authorization: Bearer <token>` on the `/sse` GET and on every `/message` POST.
     - In request mode, `X-Database-URI` (and optional `X-Admin-Base-URL` for `query-metrics`) must be sent on each `/message` POST; it is not inherited from the stream GET.
-    - Standalone SSE tool calls share one rate-limit bucket (there is no per-client HTTP key). Use HTTP mode for new integrations.
+    - Standalone SSE tool calls are rate-limited by direct peer IP. Use HTTP mode for new integrations.
 
 ## Verification
 
