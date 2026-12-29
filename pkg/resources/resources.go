@@ -298,15 +298,15 @@ func registerDBInfoResourceTemplate(s *server.MCPServer) {
 	templateURI := "kwdb://db_info/{database_name}"
 
 	// Create database info resource template
-	dbInfoResource := mcp.NewResource(
+	dbInfoResource := mcp.NewResourceTemplate(
 		templateURI,
 		"KWDB (KaiwuDB) Database Information",
-		mcp.WithResourceDescription("Information about a specific KWDB (KaiwuDB) database, including properties and tables"),
-		mcp.WithMIMEType("application/json"),
+		mcp.WithTemplateDescription("Information about a specific KWDB (KaiwuDB) database, including properties and tables"),
+		mcp.WithTemplateMIMEType("application/json"),
 	)
 
 	// Add database info resource handler
-	s.AddResource(dbInfoResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	s.AddResourceTemplate(dbInfoResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 		// 使用请求 URI 或默认模板 URI
 		uri := request.Params.URI
 		if uri == "" {
@@ -361,15 +361,15 @@ func registerTableResourceTemplate(s *server.MCPServer) {
 	templateURI := "kwdb://table/{table_name}"
 
 	// Create table resource template
-	tableResourceTemplate := mcp.NewResource(
+	tableResourceTemplate := mcp.NewResourceTemplate(
 		templateURI,
 		"Table Schema",
-		mcp.WithResourceDescription("Schema of a specific table in KWDB (KaiwuDB)"),
-		mcp.WithMIMEType("application/json"),
+		mcp.WithTemplateDescription("Schema of a specific table in KWDB (KaiwuDB)"),
+		mcp.WithTemplateMIMEType("application/json"),
 	)
 
 	// Add table resource handler with lazy loading
-	s.AddResource(tableResourceTemplate, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	s.AddResourceTemplate(tableResourceTemplate, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 		// 从URI提取表名
 		uri := request.Params.URI
 		if uri == "" {

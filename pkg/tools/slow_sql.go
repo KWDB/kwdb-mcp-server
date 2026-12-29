@@ -616,6 +616,7 @@ func registerQuerySlowSqlTool(s *server.MCPServer, defaultDatabaseURI string) {
 		"Query the KaiwuDB `/_status/statements` admin endpoint to retrieve the top slow SQL statements, optionally filtered by service latency and ranked by one of four latency/count keys.",
 		json.RawMessage(slowSqlInputSchema),
 	)
+	tool.Annotations = readOnlyToolAnnotations()
 	tool.RawOutputSchema = json.RawMessage(validOutputSchema)
 
 	s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

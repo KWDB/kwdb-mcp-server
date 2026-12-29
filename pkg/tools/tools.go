@@ -73,6 +73,24 @@ func RegisterToolsWithConfig(s *server.MCPServer, config Config) {
 // tool schema do not reject tools due to empty or invalid outputSchema.
 var validOutputSchema = []byte(`{"type":"object"}`)
 
+func readOnlyToolAnnotations() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint:    mcp.ToBoolPtr(true),
+		DestructiveHint: mcp.ToBoolPtr(false),
+		IdempotentHint:  mcp.ToBoolPtr(true),
+		OpenWorldHint:   mcp.ToBoolPtr(true),
+	}
+}
+
+func mutatingToolAnnotations() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint:    mcp.ToBoolPtr(false),
+		DestructiveHint: mcp.ToBoolPtr(true),
+		IdempotentHint:  mcp.ToBoolPtr(false),
+		OpenWorldHint:   mcp.ToBoolPtr(true),
+	}
+}
+
 var (
 	limitClausePattern = regexp.MustCompile(`(?is)\blimit\b`)
 	fetchClausePattern = regexp.MustCompile(`(?is)\bfetch\s+(first|next)\b`)
@@ -87,6 +105,11 @@ func registerReadQueryTool(s *server.MCPServer) {
 			mcp.Required(),
 			mcp.Description("SQL query to execute. Only read operations like SELECT, SHOW, EXPLAIN are allowed."),
 		),
+		// read-query is intended to be read-only, but ClassifyQuery only checks
+		// the leading keyword, so stacked statements or data-modifying CTEs can
+		// still mutate data. Do not advertise readOnlyHint until that is
+		// enforced at the database boundary.
+		mcp.WithToolAnnotation(mutatingToolAnnotations()),
 		mcp.WithRawOutputSchema(json.RawMessage(validOutputSchema)),
 	)
 
@@ -172,6 +195,7 @@ func registerWriteQueryTool(s *server.MCPServer) {
 			mcp.Required(),
 			mcp.Description("SQL query to execute. Supports all write operations including INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, etc."),
 		),
+		mcp.WithToolAnnotation(mutatingToolAnnotations()),
 		mcp.WithRawOutputSchema(json.RawMessage(validOutputSchema)),
 	)
 
