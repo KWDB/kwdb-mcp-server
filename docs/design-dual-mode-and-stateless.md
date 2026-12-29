@@ -3,6 +3,8 @@
 本文档描述 KWDB MCP Server 的**双模式**行为、**无状态多租户**设计，以及 admin HTTP 端点默认值的传递方式，便于 Code Review 与后续维护时对齐实现与文档。  
 关于 `query-metrics-history` 的具体实现细节，另见 [`docs/design-metrics-history-tool.md`](./design-metrics-history-tool.md)。
 
+> 说明：本文中的“无状态”指不依赖启动时的默认数据库连接、按请求选择数据库目标，不等同于 MCP 2026-07-28 的协议级无状态模式。协议版本兼容性见 [README_zh.md](../README_zh.md#mcp-协议兼容性) 与 [README.md](../README.md#mcp-protocol-compatibility)。
+
 ---
 
 ## 1. 目标与约束

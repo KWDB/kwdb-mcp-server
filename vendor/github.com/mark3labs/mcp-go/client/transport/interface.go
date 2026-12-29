@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -59,15 +60,39 @@ type JSONRPCRequest struct {
 	ID      mcp.RequestId `json:"id"`
 	Method  string        `json:"method"`
 	Params  any           `json:"params,omitempty"`
+	Header  http.Header   `json:"-"`
+	// RawSamplingParams holds the original sampling/createMessage parameters when received
+	// over the wire, so structured tool results can be relayed without rounding numbers.
+	RawSamplingParams json.RawMessage `json:"-"`
 }
 
+// unmarshalIncomingRequest keeps Params in its usual decoded form for transport handlers.
+func unmarshalIncomingRequest(data []byte, rawParams json.RawMessage) (JSONRPCRequest, error) {
+	var request JSONRPCRequest
+	if err := json.Unmarshal(data, &request); err != nil {
+		return request, err
+	}
+	if request.Method == string(mcp.MethodSamplingCreateMessage) {
+		if rawParams == nil {
+			var wire struct {
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(data, &wire); err != nil {
+				return request, err
+			}
+			rawParams = wire.Params
+		}
+		request.RawSamplingParams = rawParams
+	}
+	return request, nil
+}
+
+// JSONRPCResponse represents a JSON-RPC 2.0 response message.
+// Use NewJSONRPCResultResponse to create a JSONRPCResponse with a result.
+// Use NewJSONRPCErrorResponse to create a JSONRPCResponse with an error.
 type JSONRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      mcp.RequestId   `json:"id"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *struct {
-		Code    int             `json:"code"`
-		Message string          `json:"message"`
-		Data    json.RawMessage `json:"data"`
-	} `json:"error,omitempty"`
+	JSONRPC string                   `json:"jsonrpc"`
+	ID      mcp.RequestId            `json:"id"`
+	Result  json.RawMessage          `json:"result,omitempty"`
+	Error   *mcp.JSONRPCErrorDetails `json:"error,omitempty"`
 }

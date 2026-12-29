@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
+	"maps"
+	"net/url"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -39,6 +42,71 @@ type SessionWithTools interface {
 	SetSessionTools(tools map[string]ServerTool)
 }
 
+// SessionWithResources is an extension of ClientSession that can store session-specific resource data.
+type SessionWithResources interface {
+	ClientSession
+	// GetSessionResources returns the resources specific to this session, if any
+	// This method must be thread-safe for concurrent access
+	GetSessionResources() map[string]ServerResource
+	// SetSessionResources replaces the session resources and must be safe for concurrent use.
+	// Store the new map and release any storage lock before calling back into the server.
+	SetSessionResources(resources map[string]ServerResource)
+}
+
+// SessionWithResourceSubscriptions is an optional extension of ClientSession
+// implemented by sessions that track resources/subscribe state. When the
+// default subscribe/unsubscribe handlers in MCPServer service a request, they
+// will invoke SubscribeToResource or UnsubscribeFromResource on the active
+// session if it implements this interface, allowing servers to later target
+// notifications/resources/updated only at sessions that asked for updates.
+//
+// Implementations must be safe for concurrent use because requests and
+// notifications may run on independent goroutines.
+type SessionWithResourceSubscriptions interface {
+	ClientSession
+	// SubscribeToResource records that this session has subscribed to updates
+	// for the given resource URI. Subscribing the same URI twice is a no-op.
+	SubscribeToResource(uri string)
+	// UnsubscribeFromResource removes a previously recorded subscription for
+	// the given resource URI. Unsubscribing a URI that was never subscribed
+	// to is a no-op.
+	UnsubscribeFromResource(uri string)
+	// SubscribedResources returns a snapshot of the URIs this session is
+	// currently subscribed to. The returned slice is owned by the caller and
+	// safe to mutate.
+	SubscribedResources() []string
+	// IsSubscribedToResource reports whether the session is currently
+	// subscribed to updates for the given resource URI.
+	IsSubscribedToResource(uri string) bool
+}
+
+// SessionWithResourceSubscriptionsErr is an optional extension of
+// SessionWithResourceSubscriptions whose SubscribeToResourceErr method can
+// reject a subscription. When a session implements this interface, MCPServer
+// uses SubscribeToResourceErr in preference to SubscribeToResource and returns
+// RESOURCE_NOT_FOUND if it reports an error.
+//
+// Implementations must be safe for concurrent use because requests and
+// notifications may run on independent goroutines.
+type SessionWithResourceSubscriptionsErr interface {
+	SessionWithResourceSubscriptions
+	// SubscribeToResourceErr records that this session has subscribed to updates
+	// for the given resource URI, or returns an error if the URI cannot be
+	// subscribed to.
+	SubscribeToResourceErr(uri string) error
+}
+
+// SessionWithResourceTemplates is an extension of ClientSession that can store session-specific resource template data.
+type SessionWithResourceTemplates interface {
+	ClientSession
+	// GetSessionResourceTemplates returns the resource templates specific to this session, if any
+	// This method must be thread-safe for concurrent access
+	GetSessionResourceTemplates() map[string]ServerResourceTemplate
+	// SetSessionResourceTemplates replaces the session resource templates and must be safe for concurrent use.
+	// Store the new map and release any storage lock before calling back into the server.
+	SetSessionResourceTemplates(templates map[string]ServerResourceTemplate)
+}
+
 // SessionWithClientInfo is an extension of ClientSession that can store client info
 type SessionWithClientInfo interface {
 	ClientSession
@@ -57,6 +125,13 @@ type SessionWithElicitation interface {
 	ClientSession
 	// RequestElicitation sends an elicitation request to the client and waits for response
 	RequestElicitation(ctx context.Context, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error)
+}
+
+// SessionWithRoots is an extension of ClientSession that can send list roots requests
+type SessionWithRoots interface {
+	ClientSession
+	// ListRoots sends an list roots request to the client and waits for response
+	ListRoots(ctx context.Context, request mcp.ListRootsRequest) (*mcp.ListRootsResult, error)
 }
 
 // SessionWithStreamableHTTPConfig extends ClientSession to support streamable HTTP transport configurations
@@ -128,6 +203,19 @@ func (s *MCPServer) SendLogMessageToClient(ctx context.Context, notification mcp
 	if session == nil || !session.Initialized() {
 		return ErrNotificationNotInitialized
 	}
+	// Protocol version 2026-07-28 removed logging/setLevel: the level is
+	// declared per request, and a server MUST NOT emit log notifications for a
+	// request that did not ask for them (SEP-2575).
+	if info := RequestProtocolInfoFromContext(ctx); info != nil && info.Modern {
+		if info.LogLevel == "" {
+			return nil
+		}
+		if !notification.Params.Level.ShouldSendTo(info.LogLevel) {
+			return nil
+		}
+		return s.sendNotificationCore(ctx, session, s.buildLogNotification(notification))
+	}
+
 	sessionLogging, ok := session.(SessionWithLogging)
 	if !ok {
 		return ErrSessionDoesNotSupportLogging
@@ -141,31 +229,75 @@ func (s *MCPServer) SendLogMessageToClient(ctx context.Context, notification mcp
 func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotification) {
 	s.sessions.Range(func(k, v any) bool {
 		if session, ok := v.(ClientSession); ok && session.Initialized() {
-			select {
-			case session.NotificationChannel() <- notification:
-				// Successfully sent notification
-			default:
-				// Channel is blocked, if there's an error hook, use it
-				if s.hooks != nil && len(s.hooks.OnError) > 0 {
-					err := ErrNotificationChannelBlocked
-					// Copy hooks pointer to local variable to avoid race condition
-					hooks := s.hooks
-					go func(sessionID string, hooks *Hooks) {
-						ctx := context.Background()
-						// Use the error hook to report the blocked channel
-						hooks.onError(ctx, nil, "notification", map[string]any{
-							"method":    notification.Method,
-							"sessionID": sessionID,
-						}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
-					}(session.SessionID(), hooks)
-				}
-			}
+			s.broadcastToSession(session, notification)
 		}
+		return true
+	})
+	s.listenSessions.Range(func(k, _ any) bool {
+		s.broadcastToSession(k.(ClientSession), notification)
 		return true
 	})
 }
 
+func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.JSONRPCNotification) {
+	// From protocol version 2026-07-28 every server-to-client notification is
+	// opt-in: a session that opened a subscriptions/listen stream receives
+	// only the types it asked for (SEP-2575). Sessions that never opened one
+	// are unaffected.
+	var allowed bool
+	notification, allowed = prepareSubscriptionNotification(session, notification)
+	if !allowed {
+		return
+	}
+	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
+		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
+	}
+	select {
+	case session.NotificationChannel() <- notification:
+		// Successfully sent notification
+	default:
+		// Channel is blocked, if there's an error hook, use it
+		if s.hooks != nil && len(s.hooks.OnError) > 0 {
+			err := ErrNotificationChannelBlocked
+			// Copy hooks pointer to local variable to avoid race condition
+			hooks := s.hooks
+			go func(sessionID string, hooks *Hooks) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("mcp-go: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
+					}
+				}()
+				ctx := context.Background()
+				// Use the error hook to report the blocked channel
+				hooks.onError(ctx, nil, "notification", map[string]any{
+					"method":    notification.Method,
+					"sessionID": sessionID,
+				}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
+			}(session.SessionID(), hooks)
+		}
+	}
+}
+
+func prepareSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
+	if filtered, ok := session.(interface {
+		subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
+	}); ok {
+		return filtered.subscriptionNotification(notification)
+	}
+	return notification, subscriptionAllowsNotification(session, notification.Method)
+}
+
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
+	// Only list changes belong to the subscription stream. Acknowledgements
+	// and request-scoped notifications keep their existing delivery path.
+	switch notification.Method {
+	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
+		var allowed bool
+		notification, allowed = prepareSubscriptionNotification(session, notification)
+		if !allowed {
+			return nil
+		}
+	}
 	// upgrades the client-server communication to SSE stream when the server sends notifications to the client
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
@@ -181,6 +313,11 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 			// Copy hooks pointer to local variable to avoid race condition
 			hooks := s.hooks
 			go func(sID string, hooks *Hooks) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("mcp-go: panic in OnError hook (notification blocked, session %s): %v", sID, r)
+					}
+				}()
 				// Use the error hook to report the blocked channel
 				hooks.onError(ctx, nil, "notification", map[string]any{
 					"method":    notification.Method,
@@ -252,6 +389,12 @@ func (s *MCPServer) sendNotificationCore(
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
+	// A notification sent to the session a streamable HTTP POST is serving,
+	// while that POST is being handled, goes out on its stream, ahead of the
+	// response it relates to.
+	if scoped, ok := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE); ok && scoped.session == session && scoped.trySendNotification(ctx, notification) {
+		return nil
+	}
 	select {
 	case session.NotificationChannel() <- notification:
 		return nil
@@ -263,6 +406,11 @@ func (s *MCPServer) sendNotificationCore(
 			// Copy hooks pointer to local variable to avoid race condition
 			hooks := s.hooks
 			go func(sessionID string, hooks *Hooks) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("mcp-go: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
+					}
+				}()
 				// Use the error hook to report the blocked channel
 				hooks.onError(ctx, nil, "notification", map[string]any{
 					"method":    method,
@@ -296,6 +444,31 @@ func (s *MCPServer) SendNotificationToClient(
 	return s.sendNotificationCore(ctx, session, notification)
 }
 
+// SendProgressNotificationToClient sends a progress notification, such as one
+// built with mcp.NewProgressNotification, to the current client. It sends
+// nothing when the progress token is nil, because a request without a
+// progress token did not ask for progress.
+func (s *MCPServer) SendProgressNotificationToClient(
+	ctx context.Context,
+	notification mcp.ProgressNotification,
+) error {
+	p := notification.Params
+	if p.ProgressToken == nil {
+		return nil
+	}
+	params := map[string]any{
+		"progressToken": p.ProgressToken,
+		"progress":      p.Progress,
+	}
+	if p.Total != 0 {
+		params["total"] = p.Total
+	}
+	if p.Message != "" {
+		params["message"] = p.Message
+	}
+	return s.SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), params)
+}
+
 // SendNotificationToSpecificClient sends a notification to a specific client by session ID
 func (s *MCPServer) SendNotificationToSpecificClient(
 	sessionID string,
@@ -310,6 +483,10 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 	if !ok || !session.Initialized() {
 		return ErrSessionNotInitialized
 	}
+	return s.sendSessionNotification(session, method, params)
+}
+
+func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
 	notification := mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Notification: mcp.Notification{
@@ -341,6 +518,7 @@ func (s *MCPServer) AddSessionTools(sessionID string, tools ...ServerTool) error
 
 	s.implicitlyRegisterToolCapabilities()
 
+	s.sessionToolsMu.Lock()
 	// Get existing tools (this should return a thread-safe copy)
 	sessionTools := session.GetSessionTools()
 
@@ -348,17 +526,21 @@ func (s *MCPServer) AddSessionTools(sessionID string, tools ...ServerTool) error
 	newSessionTools := make(map[string]ServerTool, len(sessionTools)+len(tools))
 
 	// Copy existing tools
-	for k, v := range sessionTools {
-		newSessionTools[k] = v
-	}
+	maps.Copy(newSessionTools, sessionTools)
 
 	// Add new tools
 	for _, tool := range tools {
+		s.applyStrictInputSchemaDefault(&tool.Tool)
+		if err := validateToolHeaderAnnotations(&tool.Tool); err != nil {
+			s.sessionToolsMu.Unlock()
+			return err
+		}
 		newSessionTools[tool.Tool.Name] = tool
 	}
 
 	// Set the tools (this should be thread-safe)
 	session.SetSessionTools(newSessionTools)
+	s.sessionToolsMu.Unlock()
 
 	// It only makes sense to send tool notifications to initialized sessions --
 	// if we're not initialized yet the client can't possibly have sent their
@@ -375,6 +557,11 @@ func (s *MCPServer) AddSessionTools(sessionID string, tools ...ServerTool) error
 			if s.hooks != nil && len(s.hooks.OnError) > 0 {
 				hooks := s.hooks
 				go func(sID string, hooks *Hooks) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("mcp-go: panic in OnError hook (tools added, session %s): %v", sID, r)
+						}
+					}()
 					ctx := context.Background()
 					hooks.onError(ctx, nil, "notification", map[string]any{
 						"method":    "notifications/tools/list_changed",
@@ -400,9 +587,11 @@ func (s *MCPServer) DeleteSessionTools(sessionID string, names ...string) error 
 		return ErrSessionDoesNotSupportTools
 	}
 
+	s.sessionToolsMu.Lock()
 	// Get existing tools (this should return a thread-safe copy)
 	sessionTools := session.GetSessionTools()
 	if sessionTools == nil {
+		s.sessionToolsMu.Unlock()
 		return nil
 	}
 
@@ -410,9 +599,7 @@ func (s *MCPServer) DeleteSessionTools(sessionID string, names ...string) error 
 	newSessionTools := make(map[string]ServerTool, len(sessionTools))
 
 	// Copy existing tools except those being deleted
-	for k, v := range sessionTools {
-		newSessionTools[k] = v
-	}
+	maps.Copy(newSessionTools, sessionTools)
 
 	// Remove specified tools
 	for _, name := range names {
@@ -421,6 +608,7 @@ func (s *MCPServer) DeleteSessionTools(sessionID string, names ...string) error 
 
 	// Set the tools (this should be thread-safe)
 	session.SetSessionTools(newSessionTools)
+	s.sessionToolsMu.Unlock()
 
 	// It only makes sense to send tool notifications to initialized sessions --
 	// if we're not initialized yet the client can't possibly have sent their
@@ -437,12 +625,300 @@ func (s *MCPServer) DeleteSessionTools(sessionID string, names ...string) error 
 			if s.hooks != nil && len(s.hooks.OnError) > 0 {
 				hooks := s.hooks
 				go func(sID string, hooks *Hooks) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("mcp-go: panic in OnError hook (tools deleted, session %s): %v", sID, r)
+						}
+					}()
 					ctx := context.Background()
 					hooks.onError(ctx, nil, "notification", map[string]any{
 						"method":    "notifications/tools/list_changed",
 						"sessionID": sID,
 					}, fmt.Errorf("failed to send notification after deleting tools: %w", err))
 				}(sessionID, hooks)
+			}
+		}
+	}
+
+	return nil
+}
+
+// cloneSessionEntries returns a writable snapshot, including for an empty session.
+func cloneSessionEntries[T any](entries map[string]T) map[string]T {
+	cloned := make(map[string]T, len(entries))
+	maps.Copy(cloned, entries)
+	return cloned
+}
+
+// applySessionEntries updates a map owned by the caller.
+func applySessionEntries[T any](entries map[string]T, add map[string]T, remove []string) (map[string]T, bool) {
+	original := len(entries)
+	for _, key := range remove {
+		delete(entries, key)
+	}
+	changed := len(entries) != original || len(add) != 0
+	if entries == nil && len(add) != 0 {
+		entries = make(map[string]T, len(add))
+	}
+	maps.Copy(entries, add)
+	if changed && len(entries) <= original/4 {
+		// Go maps retain their backing storage after deletions. Rebuild on a large net shrink.
+		return cloneSessionEntries(entries), true
+	}
+	return entries, changed
+}
+
+func updateSessionEntries[T any](get func() map[string]T, set func(map[string]T), add map[string]T, remove []string) bool {
+	entries, changed := applySessionEntries(cloneSessionEntries(get()), add, remove)
+	if changed || add != nil {
+		set(entries)
+	}
+	return changed
+}
+
+// builtinResourceSession applies batches under the same lock used for reads and replacements.
+type builtinResourceSession interface {
+	SessionWithResources
+	SessionWithResourceTemplates
+	updateSessionResources(add map[string]ServerResource, remove []string) bool
+	updateSessionResourceTemplates(add map[string]ServerResourceTemplate, remove []string) bool
+}
+
+func updateSessionResources(session SessionWithResources, add map[string]ServerResource, remove []string) bool {
+	if updater, ok := session.(builtinResourceSession); ok {
+		return updater.updateSessionResources(add, remove)
+	}
+	return updateSessionEntries(session.GetSessionResources, session.SetSessionResources, add, remove)
+}
+
+func updateSessionResourceTemplates(session SessionWithResourceTemplates, add map[string]ServerResourceTemplate, remove []string) bool {
+	if updater, ok := session.(builtinResourceSession); ok {
+		return updater.updateSessionResourceTemplates(add, remove)
+	}
+	return updateSessionEntries(session.GetSessionResourceTemplates, session.SetSessionResourceTemplates, add, remove)
+}
+
+// AddSessionResource adds a resource for a specific session
+func (s *MCPServer) AddSessionResource(sessionID string, resource mcp.Resource, handler ResourceHandlerFunc) error {
+	return s.AddSessionResources(sessionID, ServerResource{Resource: resource, Handler: handler})
+}
+
+// AddSessionResources adds resources for a specific session
+func (s *MCPServer) AddSessionResources(sessionID string, resources ...ServerResource) error {
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
+	}
+
+	session, ok := sessionValue.(SessionWithResources)
+	if !ok {
+		return ErrSessionDoesNotSupportResources
+	}
+
+	// For session resources, we want listChanged enabled by default
+	s.implicitlyRegisterCapabilities(
+		func() bool { return s.capabilities.resources != nil },
+		func() { s.capabilities.resources = &resourceCapabilities{listChanged: true} },
+	)
+
+	add := make(map[string]ServerResource, len(resources))
+	for _, resource := range resources {
+		if resource.Resource.URI == "" {
+			return fmt.Errorf("resource URI cannot be empty")
+		}
+		if _, err := url.ParseRequestURI(resource.Resource.URI); err != nil {
+			return fmt.Errorf("invalid resource URI: %w", err)
+		}
+		add[resource.Resource.URI] = resource
+	}
+
+	updateSessionResources(session, add, nil)
+
+	// It only makes sense to send resource notifications to initialized sessions --
+	// if we're not initialized yet the client can't possibly have sent their
+	// initial resources/list message.
+	//
+	// For initialized sessions, honor resources.listChanged, which is specifically
+	// about whether notifications will be sent or not.
+	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/resources#capabilities>
+	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+		// Send notification only to this session
+		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
+			// Log the error but don't fail the operation
+			// The resources were successfully added, but notification failed
+			if s.hooks != nil && len(s.hooks.OnError) > 0 {
+				hooks := s.hooks
+				go func(sID string, hooks *Hooks) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("mcp-go: panic in OnError hook (resources added, session %s): %v", sID, r)
+						}
+					}()
+					ctx := context.Background()
+					hooks.onError(ctx, nil, "notification", map[string]any{
+						"method":    "notifications/resources/list_changed",
+						"sessionID": sID,
+					}, fmt.Errorf("failed to send notification after adding resources: %w", err))
+				}(sessionID, hooks)
+			}
+		}
+	}
+
+	return nil
+}
+
+// DeleteSessionResources removes resources from a specific session
+func (s *MCPServer) DeleteSessionResources(sessionID string, uris ...string) error {
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
+	}
+
+	session, ok := sessionValue.(SessionWithResources)
+	if !ok {
+		return ErrSessionDoesNotSupportResources
+	}
+
+	if !updateSessionResources(session, nil, uris) {
+		return nil
+	}
+
+	// It only makes sense to send resource notifications to initialized sessions --
+	// if we're not initialized yet the client can't possibly have sent their
+	// initial resources/list message.
+	//
+	// For initialized sessions, honor resources.listChanged, which is specifically
+	// about whether notifications will be sent or not.
+	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/resources#capabilities>
+	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+		// Send notification only to this session
+		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
+			// Log the error but don't fail the operation
+			// The resources were successfully deleted, but notification failed
+			if s.hooks != nil && len(s.hooks.OnError) > 0 {
+				hooks := s.hooks
+				go func(sID string, hooks *Hooks) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("mcp-go: panic in OnError hook (resources deleted, session %s): %v", sID, r)
+						}
+					}()
+					ctx := context.Background()
+					hooks.onError(ctx, nil, "notification", map[string]any{
+						"method":    "notifications/resources/list_changed",
+						"sessionID": sID,
+					}, fmt.Errorf("failed to send notification after deleting resources: %w", err))
+				}(sessionID, hooks)
+			}
+		}
+	}
+
+	return nil
+}
+
+// AddSessionResourceTemplate adds a resource template for a specific session
+func (s *MCPServer) AddSessionResourceTemplate(sessionID string, template mcp.ResourceTemplate, handler ResourceTemplateHandlerFunc) error {
+	return s.AddSessionResourceTemplates(sessionID, ServerResourceTemplate{
+		Template: template,
+		Handler:  handler,
+	})
+}
+
+// AddSessionResourceTemplates adds resource templates for a specific session
+func (s *MCPServer) AddSessionResourceTemplates(sessionID string, templates ...ServerResourceTemplate) error {
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
+	}
+
+	session, ok := sessionValue.(SessionWithResourceTemplates)
+	if !ok {
+		return ErrSessionDoesNotSupportResourceTemplates
+	}
+
+	// For session resource templates, enable listChanged by default
+	// This is the same behavior as session resources
+	s.implicitlyRegisterCapabilities(
+		func() bool { return s.capabilities.resources != nil },
+		func() { s.capabilities.resources = &resourceCapabilities{listChanged: true} },
+	)
+
+	add := make(map[string]ServerResourceTemplate, len(templates))
+	for _, t := range templates {
+		if !hasURITemplate(t.Template.URITemplate) {
+			return fmt.Errorf("resource template URITemplate cannot be nil")
+		}
+		raw := t.Template.URITemplate.Raw()
+		if raw == "" {
+			return fmt.Errorf("resource template URITemplate cannot be empty")
+		}
+		if t.Template.Name == "" {
+			return fmt.Errorf("resource template name cannot be empty")
+		}
+		add[raw] = t
+	}
+
+	updateSessionResourceTemplates(session, add, nil)
+
+	// Send notification if the session is initialized and listChanged is enabled
+	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
+			// Log the error but don't fail the operation
+			if s.hooks != nil && len(s.hooks.OnError) > 0 {
+				hooks := s.hooks
+				go func(sID string, hooks *Hooks) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("mcp-go: panic in OnError hook (resource templates added, session %s): %v", sID, r)
+						}
+					}()
+					ctx := context.Background()
+					hooks.onError(ctx, nil, "notification", map[string]any{
+						"method":    "notifications/resources/list_changed",
+						"sessionID": sID,
+					}, fmt.Errorf("failed to send notification after adding resource templates: %w", err))
+				}(sessionID, hooks)
+			}
+		}
+	}
+
+	return nil
+}
+
+// DeleteSessionResourceTemplates removes resource templates from a specific session
+func (s *MCPServer) DeleteSessionResourceTemplates(sessionID string, uriTemplates ...string) error {
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
+	}
+
+	session, ok := sessionValue.(SessionWithResourceTemplates)
+	if !ok {
+		return ErrSessionDoesNotSupportResourceTemplates
+	}
+
+	deletedAny := updateSessionResourceTemplates(session, nil, uriTemplates)
+
+	if deletedAny {
+		// Send notification if the session is initialized and listChanged is enabled
+		if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+			if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
+				// Log the error but don't fail the operation
+				if s.hooks != nil && len(s.hooks.OnError) > 0 {
+					hooks := s.hooks
+					go func(sID string, hooks *Hooks) {
+						defer func() {
+							if r := recover(); r != nil {
+								log.Printf("mcp-go: panic in OnError hook (resource templates deleted, session %s): %v", sID, r)
+							}
+						}()
+						ctx := context.Background()
+						hooks.onError(ctx, nil, "notification", map[string]any{
+							"method":    "notifications/resources/list_changed",
+							"sessionID": sID,
+						}, fmt.Errorf("failed to send notification after deleting resource templates: %w", err))
+					}(sessionID, hooks)
+				}
 			}
 		}
 	}

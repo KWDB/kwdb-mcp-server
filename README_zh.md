@@ -4,6 +4,10 @@
 
 KWDB MCP Server 是一个基于 [MCP](https://modelcontextprotocol.io/introduction)（Model Context Protocol，模型上下文协议）协议的服务器实现，它通过 MCP 协议提供一套工具和资源，用于与 KWDB 数据库交互和提供商业智能功能。KWDB MCP Server 支持读取、写入、查询、修改数据以及执行 DDL 操作。
 
+### MCP 协议兼容性
+
+本服务端实现 [MCP 2026-07-28 规范](https://modelcontextprotocol.io/specification/2026-07-28)，并保持对基于 `initialize` 握手的旧版客户端（`2025-11-25` 及更早版本）兼容。Streamable HTTP 的 `/mcp` 端点同时服务两代协议：现代客户端使用每请求 `_meta`、`server/discover` 以及 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` 请求头，无需会话；旧版客户端通过 `initialize` 协商版本。已弃用的 `-t sse` 传输仅为旧版客户端保留，新客户端应使用 Streamable HTTP 或 stdio。
+
 ### 架构设计
 
 KWDB MCP Server 的核心流程包括以下几个部分：
@@ -36,7 +40,7 @@ KWDB MCP Server 的核心流程包括以下几个部分：
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32002,  // RESOURCE_NOT_FOUND: 资源不存在
+        "code": -32602,  // INVALID_PARAMS: 资源不存在
         "message": "handler not found for resource URI 'kwdb://table/nonexistent': resource not found"
       }
     }
@@ -246,7 +250,7 @@ MCP Prompts 以 Markdown 文件的形式存储在 `pkg/prompts/docs/` 目录。�
 
 ### 前提条件
 
-- 已安装 Go 1.23 或更高版本。
+- 已安装 Go 1.25.5 或更高版本。
 - 已下载并安装 PostgreSQL 数据库驱动 `lib/pq`。
 - 已安装和运行 KWDB 数据库、配置数据库认证方式、创建数据库。有关详细信息，参见 [KWDB 文档官网](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/deployment/overview.html)。
 - 已创建具有表级别及以上操作权限的用户。有关详细信息，参见[创建用户](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/deployment/bare-metal/user-config-bare-metal.html)。

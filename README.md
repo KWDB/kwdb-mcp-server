@@ -6,6 +6,10 @@
 
 The KWDB MCP Server is a server implementation based on the [MCP](https://modelcontextprotocol.io/introduction) (Model Context Protocol) protocol, which provides a set of tools and resources for interacting with the KWDB database and providing business intelligence functionality through the MCP protocol. The KWDB MCP Server supports reading, writing, querying, modifying data, and performing DDL operations.
 
+### MCP Protocol Compatibility
+
+The server implements the [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28) and remains compatible with legacy `initialize`-based clients (`2025-11-25` and earlier). The Streamable HTTP `/mcp` endpoint serves both eras: modern clients use per-request `_meta`, `server/discover`, and `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers without sessions, while legacy clients negotiate a version through `initialize`. The deprecated `-t sse` transport remains available for legacy clients; new clients should use Streamable HTTP or stdio.
+
 ### Architecture
 
 The core process of the KWDB MCP Server consists of the following components:
@@ -38,7 +42,7 @@ The core process of the KWDB MCP Server consists of the following components:
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32002,  // RESOURCE_NOT_FOUND: resource does not exist
+        "code": -32602,  // INVALID_PARAMS: resource does not exist
         "message": "handler not found for resource URI 'kwdb://table/nonexistent': resource not found"
       }
     }
@@ -255,7 +259,7 @@ To modify MCP Prompts, follow these steps:
 
 ### Prerequisites
 
-- Install Go 1.23 or higher.
+- Install Go 1.25.5 or higher.
 - Download and install PostgreSQL Driver `lib/pq`.
 - Install and start KWDB, configure the authentication method, and create a database. For details, see the [KWDB Documentation Website](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/deployment/overview.html).
 - Create a user with appropriate privileges on tables and databases. For details, see [Create Users](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/deployment/bare-metal/user-config-bare-metal.html).
