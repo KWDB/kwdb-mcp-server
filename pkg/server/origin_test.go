@@ -78,13 +78,13 @@ func TestOriginGuardRejectsOriginWhenAllowlistEmpty(t *testing.T) {
 }
 
 func TestServeHTTPWithOptionsRejectsInvalidAllowedOrigin(t *testing.T) {
-	s, err := CreateServer("")
+	s, err := CreateServer(testFixedDSN)
 	if err != nil {
 		t.Fatalf("CreateServer: %v", err)
 	}
 	t.Cleanup(Cleanup)
 
-	err = ServeHTTPWithOptions(s, "127.0.0.1:0", HTTPOptions{AllowedOrigins: []string{"*"}})
+	err = ServeHTTPWithOptions(s, "127.0.0.1:0", HTTPOptions{AuthTokenFile: testTokenFile(t), AllowedOrigins: []string{"*"}})
 	if err == nil {
 		t.Fatal("ServeHTTPWithOptions accepted wildcard origin")
 	}

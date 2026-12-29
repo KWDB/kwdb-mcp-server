@@ -39,15 +39,9 @@ func TestHTTPTLSConfigEnabled(t *testing.T) {
 
 // TestCreateServer tests the server creation process
 func TestCreateServer(t *testing.T) {
-	// Stateless mode (no default connection string)
-	s, err := CreateServer("")
-	if err != nil {
-		t.Fatalf("CreateServer failed in stateless mode: %v", err)
+	if _, err := CreateServer(""); err == nil {
+		t.Fatal("empty default DSN accepted")
 	}
-	if s == nil {
-		t.Fatal("CreateServer returned nil server in stateless mode")
-	}
-	Cleanup()
 
 	// Single-DB compatible mode with (potentially invalid) connection string.
 	// InitDB uses lazy loading, so this should succeed even if the DSN is invalid.
@@ -63,7 +57,7 @@ func TestCreateServer(t *testing.T) {
 
 func TestCreateServerWithConfig(t *testing.T) {
 	t.Run("stateless mode", func(t *testing.T) {
-		s, err := CreateServerWithConfig(ServerConfig{})
+		s, err := CreateServerWithConfig(ServerConfig{TargetMode: "request", TargetAuthorization: "delegated"})
 		if err != nil {
 			t.Fatalf("CreateServerWithConfig failed in stateless mode: %v", err)
 		}
