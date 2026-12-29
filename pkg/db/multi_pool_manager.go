@@ -56,7 +56,9 @@ func (mm *MultiPoolManager) getOrCreatePool(connectionString string) (*PoolManag
 		config: DefaultPoolConfig,
 	}
 	if err := pool.InitializePool(connectionString); err != nil {
-		return nil, fmt.Errorf("failed to initialize pool for URI %q: %v", connectionString, err)
+		// Never include the connection string (or driver error text derived from
+		// it) in the returned error: it may contain database credentials.
+		return nil, fmt.Errorf("failed to initialize database pool")
 	}
 
 	mm.pools[connectionString] = pool

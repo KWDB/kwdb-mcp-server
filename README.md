@@ -70,6 +70,25 @@ The KWDB MCP Server provides the following security measures:
 - Valid queries to ensure that they match the expected operation type.
 - Print clear error messages for unauthorized operations.
 
+> **No built-in authentication.** The server does not implement login, API keys, or token validation. Authentication and authorization are delegated to an authenticated reverse proxy or API gateway in front of the server. Do not expose the `/mcp` endpoint directly to untrusted clients: terminate TLS at the gateway, enforce authentication there, and restrict network access to the server port.
+
+#### Target-host allowlist (`--allowed-db-hosts`)
+
+- The flag accepts a comma-separated list of exact hosts or `host:port` pairs, for example `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`. Host matching is case-insensitive. A bare host entry allows every port on that host; a `host:port` entry allows only that port. Bracket IPv6 literals when a port is present (`[::1]:26257`); a bare IPv6 literal is treated as a host-only entry.
+- The allowlist is enforced for every client-supplied target: `X-Database-URI` on `read-query`, `write-query`, `query-metrics`, `query-slow-sql` and the HTTP resources that read the database URI (`kwdb://product_info`, `kwdb://db_info/...`), plus `X-Admin-Base-URL`. When the admin URL is derived from a client-supplied DSN and no `X-Admin-Base-URL` or `--admin-base-url` is set, the derived admin host (port `8080`) is checked as well. When the allowlist is enabled, a client-supplied DSN must include an explicit port and bracket IPv6 hosts (portless or unbracketed-IPv6 DSNs are rejected because lib/pq would otherwise apply its own default or `PGPORT`, or parse the host/port differently), and `host`/`port`/`hostaddr` query overrides are rejected. An admin URL without an explicit port is checked on its scheme default (`80` for `http`, `443` for `https`).
+- Disallowed or malformed client targets are rejected before any database or admin network call. Error messages name the target host and port but never echo DSN credentials, userinfo, or the raw connection string.
+- **Operator-provided defaults stay trusted.** The startup connection string, the single-DB fallback DSN (`DefaultDatabaseURI`) and `--admin-base-url` are not checked against the allowlist. The allowlist restricts only targets that a client supplies or that are derived from a client-supplied DSN.
+- An empty `--allowed-db-hosts` preserves the historical allow-all behavior and logs a startup warning. Set it for any multi-tenant or gateway-exposed deployment.
+- The allowlist compares the literal host in the request; it does not resolve DNS or restrict the IP addresses a permitted hostname may resolve to. A permitted hostname that resolves to an internal address is still permitted, so combine the allowlist with network egress controls and gateway policy for strong tenant isolation. The allowlist is defense in depth, not a replacement for authentication.
+
+#### Tool-call rate limiting (`--rate-limit-rps`, `--rate-limit-burst`)
+
+- Only `tools/call` requests are limited; discovery, resources, prompts and other MCP methods are not affected by these flags. A denied call is rejected with a JSON-RPC error and the tool handler does not run.
+- Defaults are `--rate-limit-rps 20` (sustained requests per second per key) and `--rate-limit-burst 40` (bucket size). `--rate-limit-rps 0` disables rate limiting. RPS must be a finite non-negative number; when RPS is greater than 0, burst must be at least 1. Invalid values are rejected at startup.
+- The limiter is per key. For Streamable HTTP, the key is the direct peer IP from the connection (`RemoteAddr`); `X-Forwarded-For` and `X-Real-IP` are deliberately **not** trusted. For stdio, SSE, or any request without a usable client IP, all calls share one bucket.
+- **Reverse-proxy caveat:** behind a gateway or reverse proxy, the direct peer is normally the proxy, so all clients share the proxy's IP bucket. Use per-client rate limiting at the gateway (for example by authenticated identity) or disable/raise this server-side limit as appropriate. Do not add trusted-proxy header parsing inside this server as a way to recover client IPs; it would make the limiter spoofable.
+- Denied calls return JSON-RPC error code **`4290`** with message `rate limit exceeded: too many tool calls`. This application-defined code is outside the JSON-RPC reserved range (`-32768` to `-32000`) and the MCP reserved server-error range (`-32020` to `-32099`). The mcp-go default `-32029` is intentionally overridden because it lies in that reserved range.
+
 ![](./docs/asset/mcp-server-security_en.png)
 
 ### MCP Resources
@@ -382,6 +401,7 @@ Parameters:
 - The HTTP service listens on `127.0.0.1:<port>` by default, and the MCP endpoint is `http://<host>:<port>/mcp`. Set `--host 0.0.0.0` explicitly to accept connections from other machines. When started without a connection string (stateless mode), clients must send the `X-Database-URI` request header with each `read-query` / `write-query` call.
 - The Streamable HTTP endpoint validates the `Origin` header. Requests without an `Origin` header are allowed; requests carrying one must match an origin configured with `--allowed-origins`, otherwise they are rejected with HTTP 403. When `--allowed-origins` is empty, all requests carrying an `Origin` header are rejected. Example: `--allowed-origins http://localhost:3000,https://client.example.com`.
 - The inspection tools (`query-metrics`, `query-slow-sql`) derive Basic Auth and the admin endpoint URL from the `X-Database-URI` connection string; send `X-Admin-Base-URL` to override the derived URL.
+- For multi-tenant or network-exposed deployments, restrict client-supplied targets with `--allowed-db-hosts` (for example `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`) and tune tool-call throttling with `--rate-limit-rps` / `--rate-limit-burst`. Deploy behind an authenticated gateway: the server has no built-in authentication. See [Security](#security) for allowlist, rate-limit, direct-peer-IP keying and proxy caveats.
 
 - **HTTPS (TLS)** is optional: pass both `--tls-cert` and `--tls-key` with PEM file paths. The server then listens with TLS; the MCP endpoint is `https://<host>:<port>/mcp`. If only one of the two flags is set, the process exits with an error. TLS is implemented via [mcp-go](https://github.com/mark3labs/mcp-go) `WithTLSCert` (requires mcp-go v0.39+).
 
@@ -398,6 +418,9 @@ Parameters:
 - `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
 - `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1`. Use `0.0.0.0` only when remote access is intended.
 - `--allowed-origins`: Optional comma-separated list of exact `Origin` values allowed by the HTTP endpoint (for example `http://localhost:3000,https://client.example.com`). Empty rejects every request that carries an `Origin` header.
+- `--allowed-db-hosts`: Optional comma-separated list of exact target hosts or `host:port` pairs allowed for client-supplied `X-Database-URI` / `X-Admin-Base-URL` targets, including admin URLs derived from client DSNs (for example `db.example.com,admin.example.com:8080,[::1]:26257`). Bare hosts allow every port; IPv6 literals with a port must be bracketed. Empty allows all hosts and logs a warning. Operator-provided DSNs and `--admin-base-url` are trusted and not checked.
+- `--rate-limit-rps`: Sustained `tools/call` rate limit per client key in requests per second, default `20`; `0` disables rate limiting. Applies to all transports; HTTP keys by direct peer IP.
+- `--rate-limit-burst`: Maximum `tools/call` burst per client key, default `40`; must be at least `1` when `--rate-limit-rps` is greater than `0`.
 - `--tls-cert` / `--tls-key`: Optional. PEM certificate and private key for HTTP mode HTTPS. Both must be set together; only applies when `-t http`.
 - `username`: Username for connecting to the KWDB database.
 - `password`: Password for authentication.
@@ -428,6 +451,8 @@ Parameters:
   - `http`: HTTP mode (recommended)
 - `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
 - `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1` (SSE mode is deprecated).
+- `--allowed-db-hosts`: Optional comma-separated exact target hosts / `host:port` pairs for client-supplied `X-Database-URI` and `X-Admin-Base-URL` targets; empty allows all hosts (with a startup warning). See [Security](#security).
+- `--rate-limit-rps` / `--rate-limit-burst`: `tools/call` rate limit per client key, defaults `20` and `40`; RPS `0` disables. SSE has no per-client HTTP key, so all SSE calls share one bucket. See [Security](#security).
 - `username`: Username for connecting to the KWDB database.
 - `password`: Password for authentication.
 - `hostname`: IP address of the KWDB database.

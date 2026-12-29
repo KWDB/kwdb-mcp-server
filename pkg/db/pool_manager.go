@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,7 +72,7 @@ func (pm *PoolManager) InitializePool(connectionString string, config ...PoolCon
 	var err error
 	pm.db, err = sql.Open("postgres", pm.connectionString)
 	if err != nil {
-		return fmt.Errorf("failed to create database pool: %v", err)
+		return fmt.Errorf("failed to create database pool: %s", pm.redact(err.Error()))
 	}
 
 	// Configure connection pool parameters
@@ -106,15 +107,16 @@ func (pm *PoolManager) GetConnection(ctx context.Context) (*sql.DB, error) {
 
 	if err := pm.db.PingContext(pingCtx); err != nil {
 		// Connection failed, attempt to reinitialize pool
-		log.Printf("Database connection test failed, attempting to reinitialize: %v", err)
+		pingErr := pm.redact(err.Error())
+		log.Printf("Database connection test failed, attempting to reinitialize: %s", pingErr)
 
 		if reinitErr := pm.reinitializePool(); reinitErr != nil {
-			return nil, fmt.Errorf("failed to reinitialize database pool: %v (original error: %v)", reinitErr, err)
+			return nil, fmt.Errorf("failed to reinitialize database pool: %s (original error: %s)", reinitErr, pingErr)
 		}
 
 		// Test connection again
 		if err := pm.db.PingContext(pingCtx); err != nil {
-			return nil, fmt.Errorf("database connection still unavailable after reinitialize: %v", err)
+			return nil, fmt.Errorf("database connection still unavailable after reinitialize: %s", pm.redact(err.Error()))
 		}
 	}
 
@@ -132,7 +134,7 @@ func (pm *PoolManager) reinitializePool() error {
 	var err error
 	pm.db, err = sql.Open("postgres", pm.connectionString)
 	if err != nil {
-		return fmt.Errorf("failed to recreate database pool: %v", err)
+		return fmt.Errorf("failed to recreate database pool: %s", pm.redact(err.Error()))
 	}
 
 	// Reconfigure connection pool parameters
@@ -143,6 +145,22 @@ func (pm *PoolManager) reinitializePool() error {
 
 	log.Println("Database connection pool reinitialized")
 	return nil
+}
+
+// redact removes the connection string and any decoded password from an error
+// message before it is returned to a client or written to a log. Database
+// drivers such as lib/pq echo the whole DSN inside URL parse errors while
+// connecting, which would otherwise leak credentials from client-supplied
+// X-Database-URI headers.
+func (pm *PoolManager) redact(message string) string {
+	if message == "" || pm.connectionString == "" {
+		return message
+	}
+	redacted := strings.ReplaceAll(message, pm.connectionString, "[REDACTED]")
+	if info, err := ParseDBURL(pm.connectionString); err == nil && info.Password != "" {
+		redacted = strings.ReplaceAll(redacted, info.Password, "[REDACTED]")
+	}
+	return redacted
 }
 
 // ExecuteWithConnection executes database operations using connection pool

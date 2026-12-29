@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -25,9 +26,14 @@ import (
 // Per-request X-Database-URI headers override it. Admin tools need the DSN
 // credentials to sign Basic Auth against a TLS admin endpoint, so an empty
 // fallback path would fail with "TLS admin endpoint requires credentials".
+//
+// AllowedDBHosts restricts client-supplied targets (X-Database-URI,
+// X-Admin-Base-URL, and admin URLs derived from a client DSN). A nil
+// allowlist allows every target. Operator-provided defaults remain trusted.
 type Config struct {
 	DefaultAdminBaseURL string
 	DefaultDatabaseURI  string
+	AllowedDBHosts      *netguard.Allowlist
 }
 
 // resolveDBTarget 决定本次请求使用哪个数据库：X-Database-URI 优先，无 header 时回退默认池，两者都无则报错。
@@ -56,17 +62,17 @@ func RegisterTools(s *server.MCPServer) {
 // through this config.
 func RegisterToolsWithConfig(s *server.MCPServer, config Config) {
 	// Register read query tool
-	registerReadQueryTool(s)
+	registerReadQueryToolWithAllowlist(s, config.AllowedDBHosts)
 
 	// Register write query tool
-	registerWriteQueryTool(s)
+	registerWriteQueryToolWithAllowlist(s, config.AllowedDBHosts)
 
 	// Register metrics inspection tool — only consumer of the admin base URL
-	registerQueryMetricsTool(s, config.DefaultAdminBaseURL, config.DefaultDatabaseURI)
+	registerQueryMetricsToolWithAllowlist(s, config.DefaultAdminBaseURL, config.DefaultDatabaseURI, config.AllowedDBHosts)
 
 	// Register slow SQL tool — SQL-only path, still needs DSN fallback for
 	// MCP clients that inject an empty-credentials X-Database-URI stub.
-	registerQuerySlowSqlTool(s, config.DefaultDatabaseURI)
+	registerQuerySlowSqlToolWithAllowlist(s, config.DefaultDatabaseURI, config.AllowedDBHosts)
 }
 
 // validOutputSchema is a minimal JSON Schema so clients (e.g. Cursor) that validate
@@ -98,6 +104,13 @@ var (
 
 // registerReadQueryTool registers read query tool with concurrency and timeout support
 func registerReadQueryTool(s *server.MCPServer) {
+	registerReadQueryToolWithAllowlist(s, nil)
+}
+
+// registerReadQueryToolWithAllowlist registers the read query tool and
+// enforces the host allowlist on client-supplied X-Database-URI targets
+// before any database connection is attempted.
+func registerReadQueryToolWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Create read query tool
 	readQueryTool := mcp.NewTool("read-query",
 		mcp.WithDescription("Execute SELECT, SHOW, EXPLAIN and other read-only queries on KWDB (KaiwuDB). SELECT queries without a LIMIT clause will automatically have LIMIT 20 added to prevent large result sets."),
@@ -124,6 +137,11 @@ func registerReadQueryTool(s *server.MCPServer) {
 		useURI, _, missingHeader := resolveDBTarget(headerURI, db.IsDefaultPoolInitialized())
 		if missingHeader {
 			return mcp.NewToolResultError("missing X-Database-URI header"), nil
+		}
+		if headerURI != "" {
+			if err := allowlist.ValidateDatabaseURI(headerURI); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 		}
 
 		// Check if the query is a SELECT statement without LIMIT
@@ -188,6 +206,13 @@ func registerReadQueryTool(s *server.MCPServer) {
 
 // registerWriteQueryTool 注册写查询工具，支持并发和超时
 func registerWriteQueryTool(s *server.MCPServer) {
+	registerWriteQueryToolWithAllowlist(s, nil)
+}
+
+// registerWriteQueryToolWithAllowlist registers the write query tool and
+// enforces the host allowlist on client-supplied X-Database-URI targets
+// before any database connection is attempted.
+func registerWriteQueryToolWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Create write query tool
 	writeQueryTool := mcp.NewTool("write-query",
 		mcp.WithDescription("Execute data modification queries including DML and DDL operations on KWDB (KaiwuDB)"),
@@ -209,6 +234,11 @@ func registerWriteQueryTool(s *server.MCPServer) {
 		useURI, _, missingHeader := resolveDBTarget(headerURI, db.IsDefaultPoolInitialized())
 		if missingHeader {
 			return mcp.NewToolResultError("missing X-Database-URI header"), nil
+		}
+		if headerURI != "" {
+			if err := allowlist.ValidateDatabaseURI(headerURI); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 		}
 
 		var (

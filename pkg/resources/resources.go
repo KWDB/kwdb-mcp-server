@@ -9,36 +9,57 @@ import (
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
 // RegisterStaticResources registers static resources that don't depend on database connection
 func RegisterStaticResources(s *server.MCPServer) {
+	RegisterStaticResourcesWithAllowlist(s, nil)
+}
+
+// RegisterStaticResourcesWithAllowlist registers static resources that may
+// resolve a client-supplied X-Database-URI, enforcing the host allowlist
+// before any database connection is attempted.
+func RegisterStaticResourcesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Register KWDB product info resource
-	registerKWDBProductInfo(s)
+	registerKWDBProductInfo(s, allowlist)
 }
 
 // RegisterDynamicResourceTemplates registers dynamic resource templates and concrete resources
 func RegisterDynamicResourceTemplates(s *server.MCPServer) {
+	RegisterDynamicResourceTemplatesWithAllowlist(s, nil)
+}
+
+// RegisterDynamicResourceTemplatesWithAllowlist registers dynamic resource
+// templates and concrete resources, enforcing the host allowlist whenever
+// a handler resolves a client-supplied X-Database-URI.
+func RegisterDynamicResourceTemplatesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Always register template resources first
-	registerDBInfoResourceTemplate(s)
+	registerDBInfoResourceTemplate(s, allowlist)
 	registerTableResourceTemplate(s)
 
 	// Attempt to dynamically register concrete database and table resources
 	// This provides better UX when database is available, but gracefully falls back to templates
-	registerDynamicDatabaseAndTableResources(s)
+	registerDynamicDatabaseAndTableResources(s, allowlist)
 }
 
 // RegisterResources maintains compatibility but switches to lazy loading
 func RegisterResources(s *server.MCPServer) error {
-	RegisterStaticResources(s)
-	RegisterDynamicResourceTemplates(s)
+	return RegisterResourcesWithAllowlist(s, nil)
+}
+
+// RegisterResourcesWithAllowlist registers all resources with a target-host
+// allowlist. A nil allowlist preserves the historical allow-all behavior.
+func RegisterResourcesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) error {
+	RegisterStaticResourcesWithAllowlist(s, allowlist)
+	RegisterDynamicResourceTemplatesWithAllowlist(s, allowlist)
 	return nil
 }
 
 // registerKWDBProductInfo registers information about the KWDB product as a whole
-func registerKWDBProductInfo(s *server.MCPServer) {
+func registerKWDBProductInfo(s *server.MCPServer, allowlist *netguard.Allowlist) {
 
 	fixedURI := "kwdb://product_info"
 
@@ -62,6 +83,9 @@ func registerKWDBProductInfo(s *server.MCPServer) {
 			err           error
 		)
 		if dbURI != "" {
+			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
+				return nil, fmt.Errorf("failed to retrieve KWDB product information: %w", err)
+			}
 			dbProductInfo, err = db.GetProductInfoWithURI(ctx, dbURI)
 		} else {
 			dbProductInfo, err = db.GetProductInfo()
@@ -93,7 +117,7 @@ func registerKWDBProductInfo(s *server.MCPServer) {
 }
 
 // registerDynamicDatabaseAndTableResources 动态注册数据库和表资源
-func registerDynamicDatabaseAndTableResources(s *server.MCPServer) {
+func registerDynamicDatabaseAndTableResources(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Try to register concrete table resources if database is available
 	if tables, err := db.GetTablesWithContext(context.Background()); err == nil {
 		// Successfully registered specific table resources
@@ -105,13 +129,13 @@ func registerDynamicDatabaseAndTableResources(s *server.MCPServer) {
 	if databases, err := db.GetDatabases(); err == nil {
 		// Successfully registered specific database resources
 		for _, dbName := range databases {
-			registerSpecificDBInfoResource(s, dbName)
+			registerSpecificDBInfoResource(s, dbName, allowlist)
 		}
 	}
 }
 
 // registerSpecificDBInfoResource registers a resource for a specific database
-func registerSpecificDBInfoResource(s *server.MCPServer, dbName string) {
+func registerSpecificDBInfoResource(s *server.MCPServer, dbName string, allowlist *netguard.Allowlist) {
 
 	fixedURI := fmt.Sprintf("kwdb://db_info/%s", dbName)
 
@@ -132,6 +156,9 @@ func registerSpecificDBInfoResource(s *server.MCPServer, dbName string) {
 			err    error
 		)
 		if dbURI != "" {
+			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
+				return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
+			}
 			dbInfo, err = db.GetDatabaseInfoByNameWithURI(ctx, dbURI, dbName)
 		} else {
 			dbInfo, err = db.GetDatabaseInfoByName(dbName)
@@ -293,7 +320,7 @@ func extractParamFromURI(uri, template string, paramName string) (string, error)
 }
 
 // registerDBInfoResourceTemplate registers the database info resource template
-func registerDBInfoResourceTemplate(s *server.MCPServer) {
+func registerDBInfoResourceTemplate(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// 模板 URI
 	templateURI := "kwdb://db_info/{database_name}"
 
@@ -328,6 +355,9 @@ func registerDBInfoResourceTemplate(s *server.MCPServer) {
 			err    error
 		)
 		if dbURI != "" {
+			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
+				return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
+			}
 			dbInfo, err = db.GetDatabaseInfoByNameWithURI(ctx, dbURI, dbName)
 		} else {
 			dbInfo, err = db.GetDatabaseInfoByName(dbName)

@@ -22,6 +22,9 @@ func main() {
 	var adminBaseURL string
 	var host string
 	var allowedOrigins string
+	var allowedDBHosts string
+	var rateLimitRPS float64
+	var rateLimitBurst int
 	var showVersion bool
 
 	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse, or http)")
@@ -30,6 +33,9 @@ func main() {
 	flag.StringVar(&port, "port", "8080", "Port to listen on for HTTP/SSE mode")
 	flag.StringVar(&host, "host", "127.0.0.1", "Host or interface to bind for HTTP/SSE mode (use 0.0.0.0 to listen on all interfaces)")
 	flag.StringVar(&allowedOrigins, "allowed-origins", "", "Comma-separated exact Origins allowed to call the HTTP endpoint (e.g. http://localhost:3000); empty rejects every request carrying an Origin header")
+	flag.StringVar(&allowedDBHosts, "allowed-db-hosts", "", "Comma-separated exact target hosts (or host:port) allowed for client-supplied X-Database-URI/X-Admin-Base-URL and admin URLs derived from client DSNs (e.g. db.example.com,admin.example.com:8080,[::1]:26257); empty allows all hosts and logs a warning. Does not restrict operator-provided DSNs/flags")
+	flag.Float64Var(&rateLimitRPS, "rate-limit-rps", server.DefaultRateLimitRPS, "Sustained tools/call rate limit per client IP in requests per second; 0 disables rate limiting")
+	flag.IntVar(&rateLimitBurst, "rate-limit-burst", server.DefaultRateLimitBurst, "Maximum burst of tools/call requests per client IP (must be >= 1 when --rate-limit-rps > 0)")
 	flag.StringVar(&tlsCertFile, "tls-cert", "", "TLS certificate file for HTTP mode (requires --tls-key)")
 	flag.StringVar(&tlsKeyFile, "tls-key", "", "TLS private key file for HTTP mode (requires --tls-cert)")
 	flag.StringVar(&adminBaseURL, "admin-base-url", "", "Default KWDB admin HTTP base URL for query-metrics (e.g. http://10.180.153.130:8081). Lower priority than per-request X-Admin-Base-URL header; higher priority than DB URL derivation.")
@@ -54,6 +60,9 @@ func main() {
 		log.Fatalf("Invalid host: must not be empty")
 	}
 	addr := net.JoinHostPort(host, port)
+	if err := server.ValidateRateLimit(rateLimitRPS, rateLimitBurst); err != nil {
+		log.Fatalf("Invalid rate limit configuration: %v", err)
+	}
 
 	// Get remaining non-flag arguments (optional connection string)
 	args := flag.Args()
@@ -67,11 +76,15 @@ func main() {
 		ConnectionString:    connectionString,
 		DefaultAdminBaseURL: adminBaseURL,
 		DefaultDatabaseURI:  connectionString,
+		AllowedDBHosts:      allowedDBHosts,
+		RateLimitRPS:        rateLimitRPS,
+		RateLimitBurst:      rateLimitBurst,
 	})
 	if err != nil {
-		transport = strings.ToLower(transport)
 		log.Fatalf("Failed to create server: %v", err)
 	}
+	// Stop any rate-limit reaper goroutine owned by the MCP server.
+	defer func() { _ = s.Close() }()
 	defer server.Cleanup()
 
 	// Start server based on transport type
