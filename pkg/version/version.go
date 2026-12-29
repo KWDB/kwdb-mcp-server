@@ -1,5 +1,4 @@
 package version
 
-// Version identifies the development contract, not an official release.
-// Release builds can set the approved tag using go build -ldflags -X.
-var Version = "v3.2.0-secure.dev"
+// Version is shared by the CLI, MCP server metadata and release archives.
+var Version = "v4.0.0"

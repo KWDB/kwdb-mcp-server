@@ -14,7 +14,7 @@ KWDB MCP Server 可与任何支持 MCP 协议的 LLM Agent 配合使用。本地
 **安全前提（HTTP/SSE）**
 
 - HTTP/SSE 的每个请求都必须携带 `Authorization: Bearer <token>`；Token 文件使用 `--auth-token-file` 指定，或通过环境变量 `KWDB_MCP_AUTH_TOKEN_FILE` 提供。
-- Token 文件只允许 `0400`、`0600`、`0440` 或 `0640` 权限，内容为至少 43 个可打印字符的单行值（32 个随机字节的 base64 编码）。可用 `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token` 生成，再执行 `chmod 0400 /run/secrets/mcp.token`。
+- Token 文件只允许 `0400`、`0600`、`0440` 或 `0640` 权限，内容为至少 43 个可打印字符的单行值（32 个随机字节的 base64 编码）。可用 `(umask 077; set -C; openssl rand -base64 32 > /run/secrets/mcp.token)` 生成，再执行 `chmod 0400 /run/secrets/mcp.token`。
 - 非回环监听必须配置 `--tls-cert`、`--tls-key` 和 `--allowed-hosts`；只有回环地址（`127.0.0.1`、`::1`）可以使用明文 HTTP。详情见 [README 的安全性章节](../README_zh.md#安全性)。
 
 ## 前提条件
@@ -37,15 +37,19 @@ stdio 只能使用固定目标模式，不需要 HTTP Token。推荐使用 `--ds
 3. 在打开的文件中添加并保存配置。示例：
 
     ```json
-    "mcpServers": {
-      "kwdb-server": {
-        "command": "/path/to/bin/kwdb-mcp-server",
-        "args": [
-          "-t", "stdio",
-          "--dsn-file", "/path/to/kwdb.dsn"
-        ],
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server": {
+          "command": "/absolute/path/to/kwdb-mcp-server",
+          "args": [
+            "-t",
+            "stdio",
+            "--dsn-file",
+            "/path/to/kwdb.dsn"
+          ],
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
@@ -66,7 +70,7 @@ stdio 只能使用固定目标模式，不需要 HTTP Token。推荐使用 `--ds
 1. 启动服务端。下面是回环地址上的固定模式示例（只有回环地址允许明文 HTTP，且仍必须配置 Token）：
 
     ```bash
-    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+    ./kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
       --auth-token-file /run/secrets/mcp.token \
       --allowed-hosts localhost,127.0.0.1 \
       --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
@@ -77,7 +81,7 @@ stdio 只能使用固定目标模式，不需要 HTTP Token。推荐使用 `--ds
     非回环部署必须同时提供 TLS 与精确的 `--allowed-hosts`，例如：
 
     ```bash
-    ./bin/kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
+    ./kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
       --tls-cert /etc/kwdb-mcp/server.crt --tls-key /run/secrets/server.key \
       --allowed-hosts mcp.example.com \
       --auth-token-file /run/secrets/mcp.token \
@@ -89,14 +93,16 @@ stdio 只能使用固定目标模式，不需要 HTTP Token。推荐使用 `--ds
 2. 在 Cline 中添加连接配置。客户端必须把 Token 放在 HTTP 请求头中，不要放进 URL 或工具参数：
 
     ```json
-    "mcpServers": {
-      "kwdb-server-http": {
-        "url": "http://127.0.0.1:8080/mcp",
-        "headers": {
-          "Authorization": "Bearer <mcp-token>"
-        },
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server-http": {
+          "url": "http://127.0.0.1:8080/mcp",
+          "headers": {
+            "Authorization": "Bearer <mcp-token>"
+          },
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
@@ -112,7 +118,7 @@ stdio 只能使用固定目标模式，不需要 HTTP Token。推荐使用 `--ds
 请求模式不接受启动 DSN，适用于可信调用程序在每次 HTTP 请求中提供目标的场景。启动示例（默认 `allowlist` 授权）：
 
 ```bash
-./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+./kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
   --auth-token-file /run/secrets/mcp.token \
   --allowed-hosts localhost,127.0.0.1 \
   --target-mode request --target-authorization allowlist \
@@ -144,7 +150,7 @@ X-Admin-Base-URL: https://ops.example.com:8443
 1. 启动独立 SSE（回环地址示例）：
 
     ```bash
-    ./bin/kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
+    ./kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
       --auth-token-file /run/secrets/mcp.token \
       --allowed-hosts localhost,127.0.0.1 \
       --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
@@ -155,21 +161,23 @@ X-Admin-Base-URL: https://ops.example.com:8443
 2. 在 Cline 中配置 SSE 端点与认证头：
 
     ```json
-    "mcpServers": {
-      "kwdb-server-sse": {
-        "url": "http://127.0.0.1:8080/sse",
-        "headers": {
-          "Authorization": "Bearer <mcp-token>"
-        },
-        "disabled": false,
-        "autoApprove": []
+    {
+      "mcpServers": {
+        "kwdb-server-sse": {
+          "url": "http://127.0.0.1:8080/sse",
+          "headers": {
+            "Authorization": "Bearer <mcp-token>"
+          },
+          "disabled": false,
+          "autoApprove": []
+        }
       }
     }
     ```
 
     - 流端点为 `/sse`，消息端点为同源的相对路径 `/message`（不再使用 `BASE_URL` 配置）。客户端必须在 `/sse` 的 GET 和每个 `/message` POST 上发送 `Authorization: Bearer <token>`。
     - 请求模式下，`X-Database-URI`（以及 `query-metrics` 可选的 `X-Admin-Base-URL`）必须放在每个 `/message` POST 上，不能依赖从建立流的 GET 继承。
-    - SSE 的工具调用共用一个限流桶（没有每客户端 HTTP key）；新项目请改用 HTTP 模式。
+    - SSE 工具调用按直接对端 IP 限流；新项目请改用 HTTP 模式。
 
 ## 验证
 

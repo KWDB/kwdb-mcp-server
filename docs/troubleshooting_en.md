@@ -8,7 +8,7 @@ id: troubleshooting_en
 ## Startup or Listener Failures
 
 - **Missing token**: HTTP/SSE requires `--auth-token-file`, or `KWDB_MCP_AUTH_TOKEN_FILE` when the flag is omitted. An explicit empty value or invalid file does not fall back to the environment variable.
-- **Token file rejected**: Make sure it is a regular file containing one line of at least 43 printable characters (the base64 encoding of 32 random bytes; for example `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token`). Only permissions `0400`, `0600`, `0440`, or `0640` are allowed; other modes reject startup.
+- **Token file rejected**: Make sure it is a regular file containing one line of at least 43 printable characters (the base64 encoding of 32 random bytes; for example `(umask 077; set -C; openssl rand -base64 32 > /run/secrets/mcp.token)`). Only permissions `0400`, `0600`, `0440`, or `0640` are allowed; other modes reject startup.
 - **Non-loopback bind rejected**: `--host 0.0.0.0`, `::`, hostnames, and wildcard interfaces are not provably loopback. They require `--tls-cert`, `--tls-key`, and a non-empty `--allowed-hosts`. Only loopback binds (`127.0.0.0/8` or `::1`) may use plain HTTP.
 - **TLS configuration rejected**: `--tls-cert` and `--tls-key` must be supplied together as a PEM certificate and private key. Missing either one rejects startup. TLS applies to HTTP and standalone SSE.
 - **Unsupported option combination**: `stdio` supports fixed mode only and rejects `--target-mode=request` as well as network options (`--auth-token-file`, TLS, Host/Origin settings). `--target-mode=request` rejects a startup DSN, default admin URL, fixed admin credentials, or the credential reuse flag. Fixed mode rejects `--target-authorization` and `--target-policy-file`.
@@ -54,7 +54,7 @@ id: troubleshooting_en
 - JSON-RPC error **`4290`** with message `rate limit exceeded: too many tool calls` means `tools/call` exceeded the tool-call rate limit; it does not mean authentication failed. A missing/invalid token returns HTTP `401` before the tool limiter.
 - Defaults are `--rate-limit-rps 20` and `--rate-limit-burst 40`. Only `tools/call` is limited; discovery, resources, prompts, and other MCP methods are unaffected. `--rate-limit-rps 0` disables only the tool-call limit, not authentication or entry limits.
 - Streamable HTTP keys the bucket by the direct peer IP (`RemoteAddr`); `X-Forwarded-For` and `X-Real-IP` are **not** trusted. Behind a reverse proxy all clients share the proxy's bucket; rate-limit per authenticated identity at the gateway or adjust the server limit instead of parsing forwarding headers.
-- `stdio`, SSE, and calls without a usable client IP share one bucket; standalone SSE traffic can hit `4290` sooner.
+- Standalone SSE uses the direct peer IP just like Streamable HTTP. Calls over stdio or without a usable IP share one bucket.
 - Do not automatically retry write operations after `4290`. Reduce call frequency, raise `--rate-limit-rps` / `--rate-limit-burst`, or apply per-client limits at the gateway.
 
 ## SSE Mode Issues
@@ -66,6 +66,6 @@ id: troubleshooting_en
 | HTTP `401` | Both the `/sse` GET and **every** `/message` POST require `Authorization: Bearer <token>`. In request mode, `X-Database-URI` / `X-Admin-Base-URL` must also be sent on each `/message` POST, not only on the stream GET. |
 | Non-loopback SSE will not start | Configure `--tls-cert`, `--tls-key`, and a non-empty `--allowed-hosts`; plaintext non-loopback SSE is rejected. |
 | Browser CORS/Origin errors | Configure exact `--allowed-origins` values without wildcards; verify the browser's scheme, host, and port. |
-| Frequent `4290` on SSE | Standalone SSE has no per-client HTTP key, so all SSE tool calls share one rate-limit bucket. Reduce concurrency, adjust limits, or move to `/mcp`. |
+| Frequent `4290` on SSE | Clients behind one proxy share its peer-IP budget. Reduce concurrency, adjust limits, or move to `/mcp`. |
 
 > SSE is deprecated. Use Streamable HTTP `/mcp` for new integrations. Legacy SSE clients must support custom authentication headers on both the GET stream and every `/message` POST.

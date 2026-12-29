@@ -8,7 +8,7 @@ id: troubleshooting
 ## 启动失败或无法监听
 
 - **缺少 Token**：HTTP/SSE 必须配置 `--auth-token-file`，或在未指定该参数时设置 `KWDB_MCP_AUTH_TOKEN_FILE`。显式传入空值或无效文件不会回退到环境变量。
-- **Token 文件被拒绝**：确认它是普通文件，内容为一行至少 43 个可打印字符的 Token（32 个随机字节的 base64 编码，例如用 `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token` 生成）。文件权限只允许 `0400`、`0600`、`0440` 或 `0640`，其他权限会被拒绝启动。
+- **Token 文件被拒绝**：确认它是普通文件，内容为一行至少 43 个可打印字符的 Token（32 个随机字节的 base64 编码，例如用 `(umask 077; set -C; openssl rand -base64 32 > /run/secrets/mcp.token)` 生成）。文件权限只允许 `0400`、`0600`、`0440` 或 `0640`，其他权限会被拒绝启动。
 - **非回环地址被拒绝**：`--host 0.0.0.0`、`::`、主机名或通配接口都不是可证明的回环地址，必须同时提供 `--tls-cert`、`--tls-key` 和非空 `--allowed-hosts`。只有 `127.0.0.1`/`::1`（`127.0.0.0/8` 或 `::1`）等回环绑定可以使用明文 HTTP。
 - **TLS 配置错误**：`--tls-cert` 与 `--tls-key` 必须成对提供 PEM 证书和私钥；只提供一个会拒绝启动。TLS 对 HTTP 和独立 SSE 均生效。
 - **选项组合被拒绝**：`stdio` 只支持固定模式，不能使用 `--target-mode=request`，也不能设置 `--auth-token-file`、TLS、Host/Origin 等网络选项。`--target-mode=request` 不能配合启动 DSN、默认 admin 地址或固定模式的 admin 凭据/复用标志。固定模式不能配置 `--target-authorization` 或 `--target-policy-file`。
@@ -54,7 +54,7 @@ id: troubleshooting
 - JSON-RPC 错误码 **`4290`**（消息 `rate limit exceeded: too many tool calls`）表示 `tools/call` 超过工具调用速率限制，不代表认证失败。缺 Token/无效 Token 会先返回 HTTP `401`，不会到达工具限流。
 - 默认 `--rate-limit-rps 20`、`--rate-limit-burst 40`；只有 `tools/call` 受限，发现、资源、提示词等不受影响。`--rate-limit-rps 0` 只关闭工具调用限流，不会关闭认证和入口资源上限。
 - Streamable HTTP 以直接对端 IP（`RemoteAddr`）为 key，**不信任** `X-Forwarded-For`、`X-Real-IP`。放在反向代理后，所有客户端共享代理的桶；应在网关按认证身份限流或调整服务端额度，不要在服务端内解析转发头。
-- `stdio`、SSE 或无法获得客户端 IP 的调用共用一个桶；SSE 调用较集中时更容易触发 `4290`。
+- 独立 SSE 与 Streamable HTTP 都按直接对端 IP 限流。`stdio` 或无法获得客户端 IP 的调用共用一个桶。
 - 收到 `4290` 不要自动重试写操作；根据业务降低调用频率、调高 `--rate-limit-rps`/`--rate-limit-burst`，或在网关侧按客户端身份限流。
 
 ## SSE 模式相关问题
@@ -66,6 +66,6 @@ id: troubleshooting
 | 收到 `401` | `/sse` 的 GET 和**每个** `/message` POST 都需要 `Authorization: Bearer <token>`；请求模式下 `X-Database-URI` / `X-Admin-Base-URL` 也必须放在每个 `/message` POST 上，不能只在建立流的 GET 上发送。 |
 | 非回环 SSE 启动失败 | 配置 `--tls-cert`、`--tls-key` 与非空 `--allowed-hosts`；明文非回环 SSE 会被拒绝。 |
 | 浏览器 CORS/Origin 失败 | 精确配置 `--allowed-origins`，不要使用通配符；确认浏览器实际发送的 Origin 包含正确的 scheme、主机和端口。 |
-| 频繁触发 `4290` | 独立 SSE 没有每客户端 HTTP key，所有 SSE 工具调用共享一个限流桶；降低并发、调整限额或迁移到 `/mcp`。 |
+| 频繁触发 `4290` | 同一代理后的请求共享直接对端 IP 的限额；降低并发、调整限额或迁移到 `/mcp`。 |
 
 > SSE 已弃用。新集成请使用 Streamable HTTP `/mcp`；旧客户端若只能使用 SSE，请先确认它支持在 GET 与每个 POST 上自定义认证头及目标头。
