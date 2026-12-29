@@ -75,22 +75,14 @@ func newNoClientCertPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("kwdb-mcp-no-client-cert-%d-%d.crt", os.Getpid(), time.Now().UnixNano()))
 }
 
-// preparedTarget is the normalized, driver-ready description of one database
-// target. RawDSN and password are kept only for redaction and pool identity; they
-// are never used as map keys, logs or metric labels.
+// preparedTarget carries driver options and an opaque key, not an extra copy
+// of the original connection string or its individual credentials.
 type preparedTarget struct {
-	key            string // sha256 of driverDSN; opaque pool cache key
-	identity       string // host/port/user/database identity (no credentials)
-	driverDSN      string // keyword/value conninfo passed to lib/pq
-	rawDSN         string
-	request        bool
-	host           string
-	port           int
-	user           string
-	database       string
-	password       string
-	connectTimeout time.Duration
-	redactor       *redactor
+	key       string // sha256 of driverDSN; opaque pool cache key
+	identity  string // host/port/user/database identity (no credentials)
+	driverDSN string // keyword/value conninfo passed to lib/pq
+	request   bool
+	redactor  *redactor
 }
 
 // prepareTarget validates raw and converts it into a lib/pq keyword/value DSN
@@ -350,18 +342,11 @@ func prepareTarget(raw string, request bool) (preparedTarget, error) {
 	mode := strconv.FormatBool(request) + "\x00"
 	sum := sha256.Sum256([]byte(mode + driverDSN))
 	return preparedTarget{
-		key:            hex.EncodeToString(sum[:]),
-		identity:       mode + strings.ToLower(host) + "\x00" + strconv.Itoa(port) + "\x00" + user + "\x00" + database,
-		driverDSN:      driverDSN,
-		rawDSN:         raw,
-		request:        request,
-		host:           host,
-		port:           port,
-		user:           user,
-		database:       database,
-		password:       pass,
-		connectTimeout: connectTimeout,
-		redactor:       newRedactor(raw, pass),
+		key:       hex.EncodeToString(sum[:]),
+		identity:  mode + strings.ToLower(host) + "\x00" + strconv.Itoa(port) + "\x00" + user + "\x00" + database,
+		driverDSN: driverDSN,
+		request:   request,
+		redactor:  newRedactor(raw, pass),
 	}, nil
 }
 

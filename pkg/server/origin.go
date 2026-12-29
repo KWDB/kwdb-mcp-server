@@ -3,7 +3,6 @@ package server
 import (
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -88,33 +87,4 @@ func normalizeOrigin(raw string) (string, error) {
 	}
 
 	return scheme + "://" + net.JoinHostPort(host, port), nil
-}
-
-func withOriginGuard(next http.Handler, allowedOrigins []string) http.Handler {
-	allowed := make(map[string]struct{}, len(allowedOrigins))
-	for _, origin := range allowedOrigins {
-		allowed[origin] = struct{}{}
-	}
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origins := r.Header.Values("Origin")
-		if len(origins) == 0 {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if len(origins) != 1 {
-			http.Error(w, "Forbidden: invalid Origin header", http.StatusForbidden)
-			return
-		}
-		origin, err := normalizeOrigin(origins[0])
-		if err != nil {
-			http.Error(w, "Forbidden: invalid Origin header", http.StatusForbidden)
-			return
-		}
-		if _, ok := allowed[origin]; !ok {
-			http.Error(w, "Forbidden: origin not allowed", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }

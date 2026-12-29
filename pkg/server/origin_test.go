@@ -29,10 +29,19 @@ func TestParseAllowedOrigins(t *testing.T) {
 	}
 }
 
-func TestOriginGuard(t *testing.T) {
-	handler := withOriginGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func originTestHandler(t *testing.T, origins ...string) http.Handler {
+	t.Helper()
+	guard, err := newGuard("127.0.0.1:0", HTTPOptions{AllowedOrigins: origins, AuthTokenFile: testTokenFile(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return guard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), []string{"https://app.example.com:443", "http://localhost:3000"})
+	}))
+}
+
+func TestOriginGuard(t *testing.T) {
+	handler := originTestHandler(t, "https://app.example.com:443", "http://localhost:3000")
 
 	tests := []struct {
 		name    string
@@ -50,7 +59,8 @@ func TestOriginGuard(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", nil)
+			req.Header.Set("Authorization", testBearer)
 			for _, origin := range tt.origins {
 				req.Header.Add("Origin", origin)
 			}
@@ -64,11 +74,9 @@ func TestOriginGuard(t *testing.T) {
 }
 
 func TestOriginGuardRejectsOriginWhenAllowlistEmpty(t *testing.T) {
-	handler := withOriginGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}), nil)
-
-	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	handler := originTestHandler(t)
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", nil)
+	req.Header.Set("Authorization", testBearer)
 	req.Header.Set("Origin", "http://localhost:3000")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

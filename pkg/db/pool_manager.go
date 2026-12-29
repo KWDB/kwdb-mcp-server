@@ -52,8 +52,6 @@ const (
 type PoolManager struct {
 	mu          sync.RWMutex
 	db          *sql.DB
-	rawDSN      string
-	driverDSN   string
 	redactor    *redactor
 	initialized bool
 	config      PoolConfig
@@ -173,8 +171,6 @@ func (pm *PoolManager) initializePrepared(prepared preparedTarget, config PoolCo
 	sqlDB.SetConnMaxIdleTime(cfg.ConnMaxIdleTime)
 
 	pm.db = sqlDB
-	pm.rawDSN = prepared.rawDSN
-	pm.driverDSN = prepared.driverDSN
 	pm.redactor = prepared.redactor
 	pm.config = cfg
 	pm.request = prepared.request
@@ -277,8 +273,6 @@ func (pm *PoolManager) Close() error {
 		pm.db = nil
 		pm.initialized = false
 		pm.redactor = nil
-		pm.rawDSN = ""
-		pm.driverDSN = ""
 		log.Println("Database connection pool closed")
 		return err
 	}

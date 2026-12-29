@@ -119,7 +119,7 @@ MCP Tools 指 KWDB MCP Server 暴露的可执行功能，供 LLM 调用以与外
 
 #### 读查询（read-query）
 
-KWDB MCP Server 支持执行 `SELECT`、`SHOW`、`EXPLAIN` 和其他只读查询，从数据库中读取数据。用户只需要提供一个 SQL 查询语句作为输入，`read_query` 函数就会返回查询结果，结果以对象数组的形式呈现。此外，KWDB MCP Server 也支持为没有 `LIMIT` 子句的 `SELECT` 查询自动添加 `LIMIT 20`，避免生成大型结果集。
+`read-query` 支持 `SELECT`、`SHOW`、`EXPLAIN` 等查询，以对象数组返回结果。对于没有指定行数限制的简单 `SELECT`，服务端会补充 `LIMIT 20`。**工具名称和 SQL 分类不能强制数据库只读。** 本版本还会注册 `write-query`。问数和报表实例应使用专用的最小权限数据库账号，不应持有写入凭据。
 
 示例：
 
@@ -184,15 +184,17 @@ Admin 目标及凭据随目标模式而不同：
 }
 ```
 
-成功响应（上游 `/ts/query` 成功时 `code: 0`）：
+该工具依赖企业版 KaiwuDB 的 `/restapi/ts/query` 接口，暂不支持仅提供 `/ts/query` 的开源 KWDB。成功响应示例（仅展示一个序列的一个采样点）：
 
 ```json
 {
   "status": "success",
   "type": "metrics_inspection",
   "data": {
-    "code": 0,
-    "desc": ""
+    "results": [{
+      "query": {"name": "cr.node.sys.cpu.user.percent"},
+      "datapoints": [{"timestamp_nanos": 1775035140000000000, "value": 0.12}]
+    }]
   },
   "error": null
 }

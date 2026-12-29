@@ -121,7 +121,7 @@ The MCP Tools enable the KWDB MCP Server to expose executable functionality to M
 
 #### read-query
 
-The KWDB MCP Server executes the `SELECT`, `SHOW`, `EXPLAIN` statements, and other read-only queries to read data from the database. The `read_query` function returns the query results in a format of array for your SQL statement. In addition, the KWDB MCP Server will automatically add the `LIMIT 20` clause to `SELECT` queries without a `LIMIT` clause to prevent large result sets.
+`read-query` returns an array of rows for queries such as `SELECT`, `SHOW` and `EXPLAIN`. It adds `LIMIT 20` to simple `SELECT` queries without a limit. **The tool name and SQL classification do not enforce database read-only access.** This release also registers `write-query`. For reporting, use a dedicated least-privilege database account and keep write credentials out of the reporting deployment.
 
 Examples:
 
@@ -193,15 +193,17 @@ Examples:
 }
 ```
 
-Successful response (the upstream `/ts/query` returns `code: 0` on success):
+Requires the KaiwuDB `/restapi/ts/query` API. Open-source KWDB builds with only `/ts/query` are not supported by this tool. Example response (one series and one sample shown):
 
 ```json
 {
   "status": "success",
   "type": "metrics_inspection",
   "data": {
-    "code": 0,
-    "desc": ""
+    "results": [{
+      "query": {"name": "cr.node.sys.cpu.user.percent"},
+      "datapoints": [{"timestamp_nanos": 1775035140000000000, "value": 0.12}]
+    }]
   },
   "error": null
 }
