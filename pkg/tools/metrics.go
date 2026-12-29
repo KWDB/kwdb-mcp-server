@@ -205,7 +205,7 @@ func executeMetricsQuery(ctx context.Context, input metricsInput) (any, error) {
 	// the error path explicitly to keep the success/error contract clean.
 	resp, err := parseAdminResponse(rawBody)
 	if errors.Is(err, errAdminAuth) && strings.HasPrefix(t.AdminURL, "http://") {
-		return nil, fmt.Errorf("%w: HTTP admin requests never send credentials; configure a trusted HTTPS admin endpoint for authenticated metrics", err)
+		return nil, fmt.Errorf("%w: check whether this database edition supports %s; HTTP admin requests never send credentials", err, adminTSQueryPath)
 	}
 	if err != nil {
 		return nil, err
@@ -281,7 +281,7 @@ func registerQueryMetricsToolWithAllowlist(s *server.MCPServer, defaultAdminBase
 	_, _, _ = defaultAdminBaseURL, defaultDatabaseURI, allowlist
 	tool := mcp.NewToolWithRawSchema(
 		"query-metrics",
-		"Query KWDB runtime inspection metrics through the admin /ts/query API using a closed set of metric names and millisecond timestamps.",
+		"Query runtime metrics using a closed set of metric names and millisecond timestamps. Requires the KaiwuDB /restapi/ts/query API; the standalone /ts/query API is not supported.",
 		json.RawMessage(queryMetricsInputSchema),
 	)
 	tool.Annotations = readOnlyToolAnnotations()

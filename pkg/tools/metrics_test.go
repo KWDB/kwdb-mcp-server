@@ -575,7 +575,7 @@ func TestExecuteMetricsQuery(t *testing.T) {
 		if err == nil {
 			t.Fatal("executeMetricsQuery error = nil, want auth failure")
 		}
-		if !strings.Contains(err.Error(), "admin authentication failed") || !strings.Contains(err.Error(), "trusted HTTPS admin endpoint") {
+		if !strings.Contains(err.Error(), "admin authentication failed") || !strings.Contains(err.Error(), "database edition supports /restapi/ts/query") {
 			t.Fatalf("error = %q, want actionable HTTP admin authentication failure", err.Error())
 		}
 		if strings.Contains(err.Error(), "upstream-secret-detail") {
