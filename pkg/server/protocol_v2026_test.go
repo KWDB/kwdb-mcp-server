@@ -57,6 +57,7 @@ func postJSONRPC(t *testing.T, url string, body map[string]any, headers map[stri
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
+	req.Header.Set("Authorization", testBearer)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	for key, value := range headers {
@@ -82,19 +83,7 @@ func postJSONRPC(t *testing.T, url string, body map[string]any, headers map[stri
 
 func startProtocolHTTPServer(t *testing.T) string {
 	t.Helper()
-	s, err := CreateServer("")
-	if err != nil {
-		t.Fatalf("CreateServer: %v", err)
-	}
-	t.Cleanup(Cleanup)
-
-	addr := reserveLocalAddress(t)
-	go func() {
-		if err := ServeHTTPWithOptions(s, addr, HTTPOptions{}); err != nil && !strings.Contains(err.Error(), "Server closed") {
-			t.Errorf("ServeHTTPWithOptions: %v", err)
-		}
-	}()
-	return waitForHTTPServer(t, addr) + "/mcp"
+	return startAuthenticatedServer(t, ServerConfig{TargetMode: "request", TargetAuthorization: "delegated"}, false) + "/mcp"
 }
 
 func rpcResult(t *testing.T, response map[string]any) map[string]any {
@@ -126,8 +115,8 @@ func requireModernMetadata(t *testing.T, result map[string]any, wantScope string
 		t.Fatalf("cacheScope = %#v, want %s", got, wantScope)
 	}
 	ttl, ok := result["ttlMs"].(float64)
-	if !ok || ttl < 0 {
-		t.Fatalf("ttlMs = %#v, want non-negative number", result["ttlMs"])
+	if !ok || ttl != 0 {
+		t.Fatalf("ttlMs = %#v, want zero", result["ttlMs"])
 	}
 }
 
@@ -159,7 +148,7 @@ func TestModernDiscoverAndListShape(t *testing.T) {
 		t.Fatalf("server/discover returned Mcp-Session-Id %q", sessionID)
 	}
 	discoverResult := rpcResult(t, discover)
-	requireModernMetadata(t, discoverResult, "public")
+	requireModernMetadata(t, discoverResult, "private")
 	versions, ok := discoverResult["supportedVersions"].([]any)
 	if !ok || len(versions) == 0 || versions[0] != protocolV2026 {
 		t.Fatalf("supportedVersions = %#v, want %s first", discoverResult["supportedVersions"], protocolV2026)
@@ -205,7 +194,7 @@ func TestModernDiscoverAndListShape(t *testing.T) {
 				t.Fatalf("%s returned Mcp-Session-Id %q", tc.method, sessionID)
 			}
 			result := rpcResult(t, response)
-			requireModernMetadata(t, result, "public")
+			requireModernMetadata(t, result, "private")
 		})
 	}
 
@@ -216,7 +205,7 @@ func TestModernDiscoverAndListShape(t *testing.T) {
 		t.Fatalf("tools/list status = %d: %#v", status, toolsResponse)
 	}
 	toolsResult := rpcResult(t, toolsResponse)
-	requireModernMetadata(t, toolsResult, "public")
+	requireModernMetadata(t, toolsResult, "private")
 	tools, ok := toolsResult["tools"].([]any)
 	if !ok || len(tools) != 4 {
 		t.Fatalf("tools/list returned %#v, want 4 tools", toolsResult["tools"])
@@ -321,6 +310,7 @@ func TestModernHTTPGetAndDeleteReturnMethodNotAllowed(t *testing.T) {
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
+			req.Header.Set("Authorization", testBearer)
 			req.Header.Set("MCP-Protocol-Version", protocolV2026)
 			req.Header.Set("Mcp-Method", "tools/list")
 			resp, err := http.DefaultClient.Do(req)
@@ -395,7 +385,7 @@ func TestLegacyInitializeStillSupportedOnSameEndpoint(t *testing.T) {
 }
 
 func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
-	s, err := CreateServer("")
+	s, err := CreateServer(testFixedDSN)
 	if err != nil {
 		t.Fatalf("CreateServer: %v", err)
 	}
@@ -418,7 +408,7 @@ func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
 	var output bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	stdio := mcpserver.NewStdioServer(s)
+	stdio := mcpserver.NewStdioServer(s.MCPServer)
 	if err := stdio.Listen(ctx, strings.NewReader(input.String()), &output); err != nil {
 		t.Fatalf("stdio Listen: %v", err)
 	}
@@ -448,7 +438,7 @@ func TestModernStdioDiscoverWithoutInitialize(t *testing.T) {
 	}
 
 	discoverResult := rpcResult(t, responses[1])
-	requireModernMetadata(t, discoverResult, "public")
+	requireModernMetadata(t, discoverResult, "private")
 	toolsResult := rpcResult(t, responses[2])
-	requireModernMetadata(t, toolsResult, "public")
+	requireModernMetadata(t, toolsResult, "private")
 }

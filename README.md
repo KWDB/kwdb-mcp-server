@@ -26,7 +26,7 @@ The core process of the KWDB MCP Server consists of the following components:
 - **Read Operations**: execute `SELECT`, `SHOW`, `EXPLAIN`, and other read-only queries.
 - **Write Operations**: execute `INSERT`, `UPDATE`, `DELETE`, and `CREATE`, `DROP`, `ALTER` DDL operations.
 - **Database Information**: get information about the database, including tables and their schemas.
-- **Inspection Tools**: `query-metrics` (fixed catalog of 32 runtime metrics against the admin `/restapi/ts/query` endpoint) and `query-slow-sql` (top-N slow SQL statements via a SELECT against `kwdb_internal.node_statement_statistics`) — both derive credentials from the existing DB URL, supporting both TLS and insecure KaiwuDB deployments.
+- **Inspection Tools**: `query-metrics` (fixed catalog of 32 runtime metrics against the admin `/restapi/ts/query` endpoint) and `query-slow-sql` (top-N slow SQL statements via a SELECT against `kwdb_internal.node_statement_statistics`; SQL only, no admin endpoint). Fixed and request modes use different target and credential rules; see [Security](#security) and [Admin endpoint credentials and trust](#admin-endpoint-credentials-and-trust).
 - **Syntax Guide**: access a comprehensive syntax guide for KWDB through Prompts.
 - **Standard API Response**: provide consistent error handling mechanisms.
     - **Tools Error**: error information is wrapped in result objects with `isError` flag.
@@ -64,30 +64,44 @@ The core process of the KWDB MCP Server consists of the following components:
 
 ### Security
 
-The KWDB MCP Server provides the following security measures:
+#### Authentication (`--auth-token-file`)
 
-- Provide separate tools for read and write operations.
-- Valid queries to ensure that they match the expected operation type.
-- Print clear error messages for unauthorized operations.
+- HTTP and SSE require a Bearer token on every request: `/mcp`, `/sse`, and `/message` all require exactly one `Authorization: Bearer <token>` header. stdio does not use an HTTP token. A missing or invalid token returns HTTP `401` with `WWW-Authenticate: Bearer`.
+- Start an HTTP or SSE listener with `--auth-token-file <path>`, or set `KWDB_MCP_AUTH_TOKEN_FILE` when the flag is omitted. An explicit `--auth-token-file` value must name a valid readable token file; an empty or invalid explicit value is rejected and does not fall back to the environment variable or anonymous access.
+- The token file must be a regular file containing one line of at least 43 printable characters — the base64 encoding of 32 random bytes (for example `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token`). A trailing newline is ignored. Only permissions `0400`, `0600`, `0440`, or `0640` are accepted; any other mode rejects startup. Never log or echo the token, and do not put it in a URL, tool argument, or model prompt.
+- One token represents one service identity, not an end user. Use a dedicated token and isolated instance per trust boundary; untrusted tenants must not share an instance or token. Rotate by preparing a new token file and restarting the listener; old sessions are closed with the old listener.
+- An authenticated reverse proxy or API gateway can still be used: have it authenticate end users, remove untrusted identity headers, inject a backend-only token, and protect the proxy-to-server hop with HTTPS when they are on different hosts. Do not rely only on loopback, `Host`, `Origin`, forwarding headers, or a session ID for access control.
 
-> **No built-in authentication.** The server does not implement login, API keys, or token validation. Authentication and authorization are delegated to an authenticated reverse proxy or API gateway in front of the server. Do not expose the `/mcp` endpoint directly to untrusted clients: terminate TLS at the gateway, enforce authentication there, and restrict network access to the server port.
+#### Listener TLS, Host, and Origin
 
-#### Target-host allowlist (`--allowed-db-hosts`)
+- `--host` defaults to `127.0.0.1`. Plain HTTP is accepted only on a provably loopback bind (`127.0.0.0/8` or `::1`). Any non-loopback bind — including `0.0.0.0`, `::`, hostnames, or wildcard interfaces — must configure both `--tls-cert` and `--tls-key` and a non-empty `--allowed-hosts`; otherwise startup fails. The TLS flags apply to HTTP and standalone SSE, must be supplied together, and never downgrade to HTTP.
+- `--allowed-hosts`: comma-separated exact `Host` names or `host:port` entries (no wildcards, schemes, or paths). When set, only matching `Host` values are accepted. Without it, a loopback listener accepts only `localhost` and loopback IP literals; a non-loopback listener cannot start. For a public name or reverse proxy, list the exact host names (and ports if applicable) that clients send in `Host`. Rejected `Host` values return HTTP `403`.
+- `--allowed-origins`: comma-separated exact browser origins of the form `scheme://host[:port]`. A request with an `Origin` header is accepted only if it matches exactly; an empty list rejects every request carrying `Origin`. Approved origins are echoed exactly with `Vary: Origin`; `*` is never returned. CORS preflight only validates the approved origin, method, and allowed headers and does not execute MCP or bypass authentication. A request without `Origin` must still authenticate.
 
-- The flag accepts a comma-separated list of exact hosts or `host:port` pairs, for example `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`. Host matching is case-insensitive. A bare host entry allows every port on that host; a `host:port` entry allows only that port. Bracket IPv6 literals when a port is present (`[::1]:26257`); a bare IPv6 literal is treated as a host-only entry.
-- The allowlist is enforced for every client-supplied target: `X-Database-URI` on `read-query`, `write-query`, `query-metrics`, `query-slow-sql` and the HTTP resources that read the database URI (`kwdb://product_info`, `kwdb://db_info/...`), plus `X-Admin-Base-URL`. When the admin URL is derived from a client-supplied DSN and no `X-Admin-Base-URL` or `--admin-base-url` is set, the derived admin host (port `8080`) is checked as well. When the allowlist is enabled, a client-supplied DSN must include an explicit port and bracket IPv6 hosts (portless or unbracketed-IPv6 DSNs are rejected because lib/pq would otherwise apply its own default or `PGPORT`, or parse the host/port differently), and `host`/`port`/`hostaddr` query overrides are rejected. An admin URL without an explicit port is checked on its scheme default (`80` for `http`, `443` for `https`).
-- Disallowed or malformed client targets are rejected before any database or admin network call. Error messages name the target host and port but never echo DSN credentials, userinfo, or the raw connection string.
-- **Operator-provided defaults stay trusted.** The startup connection string, the single-DB fallback DSN (`DefaultDatabaseURI`) and `--admin-base-url` are not checked against the allowlist. The allowlist restricts only targets that a client supplies or that are derived from a client-supplied DSN.
-- An empty `--allowed-db-hosts` preserves the historical allow-all behavior and logs a startup warning. Set it for any multi-tenant or gateway-exposed deployment.
-- The allowlist compares the literal host in the request; it does not resolve DNS or restrict the IP addresses a permitted hostname may resolve to. A permitted hostname that resolves to an internal address is still permitted, so combine the allowlist with network egress controls and gateway policy for strong tenant isolation. The allowlist is defense in depth, not a replacement for authentication.
+#### Target modes and authorization (`--target-mode`, `--target-authorization`)
+
+- `--target-mode=fixed` (default) needs one startup database URI: pass `--dsn-file <path>` (recommended; a regular restricted file containing one PostgreSQL URI) or put the URI as the only positional argument. The two are mutually exclusive. `read-query`, `write-query`, database resources/prompts, and `query-slow-sql` use the fixed SQL target; `query-metrics` uses the fixed admin target. Do not send `X-Database-URI` or `X-Admin-Base-URL` in fixed mode: their presence, even empty, is rejected.
+- `--target-mode=request` accepts no startup DSN, no default admin URL, and no startup admin credentials or reuse flag. It is allowed on HTTP and SSE only. Discovery needs no target header; SQL tools and database-reading resources/dynamic prompts must receive `X-Database-URI` on every request; `query-metrics` uses that request's `X-Database-URI` and may also use `X-Admin-Base-URL`; `query-slow-sql` uses only the SQL target and never calls admin. Put both target headers in the trusted client's HTTP configuration, never in tool arguments, model prompts, or URLs. Missing, empty, duplicate, conflicting, or invalid target headers fail closed: there is no fallback to a startup or previous request target, and targets never carry over between requests or sessions.
+- Request-mode authorization: `--target-authorization=allowlist` is the default and requires a non-empty `--allowed-db-hosts` list; a missing list rejects startup. `--target-authorization=delegated` must be selected explicitly. It is for a dedicated trusted backend that approves data-source targets itself; it may start with no data sources and omit `--allowed-db-hosts`. Delegated authorization does not authenticate end users and does not loosen TLS, target pairing, or egress limits; do not give this token to users, browsers, models, or generic connectors. `request` with `stdio`, a startup DSN, a default admin URL, default admin credentials, or a credential reuse flag is rejected. Fixed mode with a dynamic authorization mode or `--target-policy-file` is rejected.
+- `--allowed-db-hosts`: comma-separated exact SQL/admin hosts or `host:port` entries (for example `db.example.com:26257,ops.example.com:8443,[::1]:26257`). In request mode every client-selected SQL and admin target must match; list explicit ports and bracket IPv6 literals that carry a port. In `delegated` mode it is optional and, when present, can only narrow policy. An empty list does not mean allow-all in request mode; `allowlist` cannot start without it. Matching is literal, does not resolve DNS, and does not restrict the IP addresses a permitted hostname may resolve to; combine it with network egress controls.
+- `--target-policy-file` (optional, request mode): a JSON array of rules. Each rule requires `sql` (an exact `host:port`) and `adminOrigins` (an array of exact admin origins; an empty array means SQL only), plus optional `sqlCAFile`, `adminCAFile`, `allowInsecureSQL`, `allowPlainAdmin`, and the mTLS trio `sqlCertFile`, `sqlKeyFile`, `sqlUser` (all three together). Credential fields, wildcards, duplicate `sql` keys, unknown fields, and malformed values are rejected. When configured, only listed SQL targets and paired admin origins are accepted (and `--allowed-db-hosts`, if also set, only narrows them); do not rely on two independently allowlisted hosts to justify cross-host credentials. Without a policy file, request mode allows only the same normalized host for SQL and HTTPS admin (different approved ports are allowed); cross-host use, plaintext admin, private CA, or SQL client-certificate use requires explicit policy rules. `allowInsecureSQL=true` allows `sslmode=disable` only for that rule; it never permits `require` or `verify-ca` in request mode. `allowPlainAdmin=true` permits only the explicitly listed HTTP admin origins. A rule with SQL client-certificate fields must be the only rule, bind one SQL endpoint/user, and cannot set `allowInsecureSQL`.
+- SQL TLS in request mode: omitting `sslmode` makes the server require `verify-full`; `verify-full` is accepted; `require` and `verify-ca` are rejected; `disable` is accepted only with `allowInsecureSQL=true` for that target. Fixed mode keeps the driver's `disable`, `require`, `verify-ca`, and `verify-full`; `verify-full` is recommended, and `allow`/`prefer` are not supported values. TLS trust is never downgraded automatically.
+
+#### Admin endpoint credentials and trust
+
+- `query-metrics` uses the admin `/restapi/ts/query` endpoint; `query-slow-sql` is a SQL `SELECT` over `kwdb_internal.node_statement_statistics` and does not use the admin endpoint or admin credentials.
+- In fixed mode, `--admin-base-url` optionally sets the final admin origin; when omitted, the admin origin is derived from the fixed SQL host as HTTPS port `8080`. A plain HTTP admin endpoint must be set explicitly with `--admin-base-url`; it must not be given admin credentials. `--admin-ca-file` is a PEM trust bundle used only for admin HTTPS; the default is the system trust store. Redirects are not followed automatically; configure the final URL.
+- Fixed-mode HTTPS admin requires credentials from either `--admin-credentials-file` or `--admin-use-db-credentials` (the latter explicitly allows reusing the fixed SQL credentials for the bound HTTPS admin origin). The two are mutually exclusive. Without either, the server still starts, but `query-metrics` returns a missing-credentials error and sends no anonymous or fallback HTTPS request; SQL tools and `query-slow-sql` are unaffected. Supplying credentials together with a plain HTTP admin target is rejected at startup.
+- The credentials file is a UTF-8 JSON object with exactly two non-empty string fields, `username` and `password`; duplicate keys, unknown keys, wrong types, empty values, and trailing content are rejected. Keep it readable only by the server process.
+- In request mode, `query-metrics` uses only the current request's `X-Database-URI` credentials (when the admin target is HTTPS) and optionally `X-Admin-Base-URL`; it never reads fixed admin settings, startup credentials, or another request's target. If the request's admin target needs Basic credentials and the request DSN has none, only the metrics call fails; there is no fallback.
 
 #### Tool-call rate limiting (`--rate-limit-rps`, `--rate-limit-burst`)
 
-- Only `tools/call` requests are limited; discovery, resources, prompts and other MCP methods are not affected by these flags. A denied call is rejected with a JSON-RPC error and the tool handler does not run.
-- Defaults are `--rate-limit-rps 20` (sustained requests per second per key) and `--rate-limit-burst 40` (bucket size). `--rate-limit-rps 0` disables rate limiting. RPS must be a finite non-negative number; when RPS is greater than 0, burst must be at least 1. Invalid values are rejected at startup.
+- Only `tools/call` requests are limited; discovery, resources, prompts, and other MCP methods are not affected by these flags. A denied call is rejected with a JSON-RPC error and the tool handler does not run.
+- Defaults are `--rate-limit-rps 20` (sustained requests per second per key) and `--rate-limit-burst 40` (bucket size). `--rate-limit-rps 0` disables tool-call rate limiting (authentication and resource limits remain active). RPS must be a finite non-negative number; when RPS is greater than 0, burst must be at least 1. Invalid values are rejected at startup.
 - The limiter is per key. For Streamable HTTP, the key is the direct peer IP from the connection (`RemoteAddr`); `X-Forwarded-For` and `X-Real-IP` are deliberately **not** trusted. For stdio, SSE, or any request without a usable client IP, all calls share one bucket.
-- **Reverse-proxy caveat:** behind a gateway or reverse proxy, the direct peer is normally the proxy, so all clients share the proxy's IP bucket. Use per-client rate limiting at the gateway (for example by authenticated identity) or disable/raise this server-side limit as appropriate. Do not add trusted-proxy header parsing inside this server as a way to recover client IPs; it would make the limiter spoofable.
-- Denied calls return JSON-RPC error code **`4290`** with message `rate limit exceeded: too many tool calls`. This application-defined code is outside the JSON-RPC reserved range (`-32768` to `-32000`) and the MCP reserved server-error range (`-32020` to `-32099`). The mcp-go default `-32029` is intentionally overridden because it lies in that reserved range.
+- **Reverse-proxy caveat:** behind a gateway or reverse proxy, the direct peer is normally the proxy, so all clients share the proxy's IP bucket. Use per-client rate limiting at the gateway (for example by authenticated identity) or adjust this server-side limit as appropriate. Do not add trusted-proxy header parsing inside this server as a way to recover client IPs; it would make the limiter spoofable.
+- Denied calls return JSON-RPC error code **`4290`** with message `rate limit exceeded: too many tool calls`. This application-defined code is outside the JSON-RPC reserved range (`-32768` to `-32000`) and the MCP reserved server-error range (`-32020` to `-32099`). The mcp-go default `-32029` is intentionally overridden because it lies in that reserved range. Do not automatically retry write tool calls after a `4290`.
 
 ![](./docs/asset/mcp-server-security_en.png)
 
@@ -107,7 +121,7 @@ The MCP Tools enable the KWDB MCP Server to expose executable functionality to M
 
 #### read-query
 
-The KWDB MCP Server executes the `SELECT`, `SHOW`, `EXPLAIN` statements, and other read-only queries to read data from the database. The `read_query` function returns the query results in a format of array for your SQL statement. In addition, the KWDB MCP Server will automatically add the `LIMIT 20` clause to `SELECT` queries without a `LIMIT` clause to prevent large result sets.
+`read-query` returns an array of rows for queries such as `SELECT`, `SHOW` and `EXPLAIN`. It adds `LIMIT 20` to simple `SELECT` queries without a limit. **The tool name and SQL classification do not enforce database read-only access.** This release also registers `write-query`. For reporting, use a dedicated least-privilege database account and keep write credentials out of the reporting deployment.
 
 Examples:
 
@@ -150,7 +164,12 @@ DROP TABLE products;
 
 #### query-metrics
 
-The KWDB MCP Server can query historical runtime metrics through the database admin `/ts/query` API. The tool accepts a fixed catalog of 32 inspection metrics (QPS, CPU, memory, latency, storage, cluster, network) defined in `docs/design-tls-inspection-tools.md`. Each call requires `metric_names`, `start_ms`, `end_ms`, and `sample_ms`. Basic Auth credentials are derived from the connection string's `user:password`.
+The KWDB MCP Server can query historical runtime metrics through the database admin `/restapi/ts/query` API. The tool accepts a fixed catalog of 32 inspection metrics (QPS, CPU, memory, latency, storage, cluster, network). Each call requires `metric_names`, `start_ms`, `end_ms`, and `sample_ms`.
+
+The admin target and its credentials depend on the target mode:
+
+- In `fixed` mode, the admin origin comes from `--admin-base-url` or is derived from the fixed SQL host as HTTPS port `8080`. Fixed HTTPS admin requires either `--admin-credentials-file` or `--admin-use-db-credentials`; without either, the call returns a missing-credentials error and no HTTPS admin request is sent. `--admin-ca-file` supplies an optional PEM trust bundle; HTTPS certificates are always verified.
+- In `request` mode, `query-metrics` uses only the current request's `X-Database-URI` credentials; `X-Admin-Base-URL` is optional. It never uses fixed admin settings, startup credentials, or another request's target. Metrics require Basic credentials for an HTTPS admin target; plain HTTP admin targets are accepted only when explicitly approved by policy.
 
 The 32-metric catalog spans these categories (all `derivative: "none"`):
 
@@ -174,15 +193,17 @@ Examples:
 }
 ```
 
-Successful response (the upstream `/ts/query` returns `code: 0` on success):
+Requires the KaiwuDB `/restapi/ts/query` API. Open-source KWDB builds with only `/ts/query` are not supported by this tool. Example response (one series and one sample shown):
 
 ```json
 {
   "status": "success",
   "type": "metrics_inspection",
   "data": {
-    "code": 0,
-    "desc": ""
+    "results": [{
+      "query": {"name": "cr.node.sys.cpu.user.percent"},
+      "datapoints": [{"timestamp_nanos": 1775035140000000000, "value": 0.12}]
+    }]
   },
   "error": null
 }
@@ -224,7 +245,7 @@ Successful response (truncated for brevity):
 }
 ```
 
-Both `query-metrics` and `query-slow-sql` reuse the same `X-Database-URI` header (or default pool) and derive their Basic Auth from the saved credentials; the admin endpoint URL is auto-derived from the DB URL's host. TLS endpoints skip certificate verification to match the KaiwuDB self-signed convention.
+`query-slow-sql` is SQL-only: in `fixed` mode it uses the fixed SQL target; in `request` mode it uses the current request's `X-Database-URI`. It never calls the admin endpoint and does not require `X-Admin-Base-URL`, `--admin-base-url`, or admin credentials.
 
 ### MCP Prompts
 
@@ -345,120 +366,129 @@ kwdb-mcp-server/
 
 ### Start KWDB MCP Server
 
-The KWDB MCP Server supports three transport modes:
+The server supports three transports:
 
-- **StdIO (Standard Input/Output) mode**: Uses standard input/output for communication. This is the default mode.
-- **HTTP mode (Recommended)**: Uses HTTP for communication. This is the recommended mode for production.
-- **SSE (Server-Sent Events) mode (Deprecated)**: Uses HTTP POST and SSE for communication. This mode will be deprecated soon.
+- **stdio** (default): local process over standard input/output.
+- **Streamable HTTP** (`-t http`, recommended): `/mcp`.
+- **SSE** (`-t sse`, deprecated): standalone SSE `/sse` plus `/message`; new clients should use HTTP `/mcp`.
 
-**Operating modes**
+HTTP and SSE are network transports and always require a Bearer token and a target mode. `stdio` uses fixed mode only and does not require an HTTP token. See [Security](#security) for token files, TLS/Host/Origin requirements, target headers, admin credentials, and rate limiting.
 
-- **Single-DB (compatibility)**: Start the server with an optional PostgreSQL connection string as the first argument (or via `CONNECTION_STRING` in the Makefile). The server initializes a default connection pool. Tools `read-query` and `write-query` may be called **without** the `X-Database-URI` header; they use this default pool.
-- **Stateless multi-tenant**: Start the server **without** a connection string (e.g. `./bin/kwdb-mcp-server` or `./bin/kwdb-mcp-server -t http -p 8080`). The server does not open any database until a tool is invoked. Every `read-query` and `write-query` call **must** send the request header **`X-Database-URI`** with a full PostgreSQL connection string; otherwise the tool returns an error: `missing X-Database-URI header`.
-- **Admin endpoint auto-derived**: Inspection tools (`query-metrics`, `query-slow-sql`) derive the admin endpoint URL from the connection string's host (default port 8080) and derive Basic Auth credentials from the same connection string. No separate admin configuration is needed; the connection string's `sslmode` and cert paths determine whether the admin endpoint is reached over `http` or `https`. To override the derived admin URL on a per-request basis, send `X-Admin-Base-URL`.
+**Target modes**
 
----
+- **Fixed (`--target-mode=fixed`, default)**: supply one fixed PostgreSQL URI with `--dsn-file /path/to/kwdb.dsn` (recommended) or as the only positional argument. The URI and `--dsn-file` are mutually exclusive. `read-query`, `write-query`, database resources/prompts, and `query-slow-sql` use this fixed SQL target; `query-metrics` uses the fixed admin target. Clients must not send `X-Database-URI` or `X-Admin-Base-URL`.
+- **Request (`--target-mode=request`)**: no startup DSN or admin defaults. Clients must send `X-Database-URI` (and for metrics optionally `X-Admin-Base-URL`) on each request; discovery uses authentication only. `--target-authorization=allowlist` (default) requires non-empty `--allowed-db-hosts`; `--target-authorization=delegated` is only for a dedicated trusted backend that approves targets and may omit the list. Request mode is not available on stdio.
+- For fixed HTTPS admin metrics, provide `--admin-credentials-file` or `--admin-use-db-credentials`; see [Admin endpoint credentials and trust](#admin-endpoint-credentials-and-trust).
 
 #### StdIO Mode
 
-- Run the KWDB MCP Server (with an optional connection string for single-DB mode):
+- Run with a fixed DSN file (recommended):
 
     ```shell
-    ./bin/kwdb-mcp-server "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable"
+    ./bin/kwdb-mcp-server -t stdio --dsn-file /run/secrets/kwdb.dsn
     ```
 
-- Or run without a connection string for stateless mode; then each `read-query` / `write-query` call must send the `X-Database-URI` header. Inspection tools (`query-metrics`, `query-slow-sql`) automatically derive the admin endpoint URL and Basic Auth from this same connection string; send `X-Admin-Base-URL` to override the derived URL.
+- Positional DSN is still accepted for compatibility, but passing secrets on the command line is not recommended:
 
     ```shell
-    ./bin/kwdb-mcp-server
+    ./bin/kwdb-mcp-server -t stdio "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=verify-full"
     ```
 
-- Run the KWDB MCP Server using the Makefile:
+- Using the Makefile: `DSN_FILE=/run/secrets/kwdb.dsn make run`
 
-    ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" make run
-    ```
+`stdio` defaults to `fixed` target mode, must not use `--target-mode=request`, and does not require an HTTP token or accept network-only options (`--auth-token-file`, TLS, Host/Origin flags).
 
 Parameters:
 
-- `username`: Username for connecting to the KWDB database.
-- `password`: Password for authentication.
-- `hostname`: IP address of the KWDB database.
-- `port`: Port for connecting to the KWDB database.
-- `database_name`: Name of the KWDB database to access.
-- `sslmode`: SSL mode. Supported values: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. For details, see [SSL Mode Parameters](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0).
-
----
+- `-t` or `--transport`: Transport type, supports `stdio`, `sse`, `http`; default `stdio`.
+- `--dsn-file`: Fixed PostgreSQL URI file (one line, regular restricted file). Mutually exclusive with a positional DSN.
+- `--target-mode`: `fixed` (default) or `request` (HTTP/SSE only).
+- `--allowed-origins`, `--allowed-hosts`, `--auth-token-file`, `--tls-cert`, `--tls-key`: HTTP/SSE only; see [Security](#security).
+- `username`, `password`, `hostname`, `port`, `database_name`: components of the PostgreSQL URI.
+- `sslmode`: Fixed mode supports `disable`, `require`, `verify-ca`, and `verify-full`; `verify-full` is recommended. `allow` and `prefer` are not supported values. In request mode, omit `sslmode` to use `verify-full`, or use `verify-full`; `disable` requires `allowInsecureSQL=true` in `--target-policy-file` for that target, while `require` and `verify-ca` are rejected.
 
 #### HTTP Mode (Recommended)
 
-- Run the KWDB MCP Server in HTTP mode:
+- Fixed mode on loopback (plain HTTP is allowed only on loopback; a Bearer token is still required):
 
     ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-http
+    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
     ```
 
-- The HTTP service listens on `127.0.0.1:<port>` by default, and the MCP endpoint is `http://<host>:<port>/mcp`. Set `--host 0.0.0.0` explicitly to accept connections from other machines. When started without a connection string (stateless mode), clients must send the `X-Database-URI` request header with each `read-query` / `write-query` call.
-- The Streamable HTTP endpoint validates the `Origin` header. Requests without an `Origin` header are allowed; requests carrying one must match an origin configured with `--allowed-origins`, otherwise they are rejected with HTTP 403. When `--allowed-origins` is empty, all requests carrying an `Origin` header are rejected. Example: `--allowed-origins http://localhost:3000,https://client.example.com`.
-- The inspection tools (`query-metrics`, `query-slow-sql`) derive Basic Auth and the admin endpoint URL from the `X-Database-URI` connection string; send `X-Admin-Base-URL` to override the derived URL.
-- For multi-tenant or network-exposed deployments, restrict client-supplied targets with `--allowed-db-hosts` (for example `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`) and tune tool-call throttling with `--rate-limit-rps` / `--rate-limit-burst`. Deploy behind an authenticated gateway: the server has no built-in authentication. See [Security](#security) for allowlist, rate-limit, direct-peer-IP keying and proxy caveats.
+    The MCP endpoint is `http://127.0.0.1:8080/mcp`. Every client request must include `Authorization: Bearer <token>`.
 
-- **HTTPS (TLS)** is optional: pass both `--tls-cert` and `--tls-key` with PEM file paths. The server then listens with TLS; the MCP endpoint is `https://<host>:<port>/mcp`. If only one of the two flags is set, the process exits with an error. TLS is implemented via [mcp-go](https://github.com/mark3labs/mcp-go) `WithTLSCert` (requires mcp-go v0.39+).
+- Fixed mode on a non-loopback address (HTTPS and `--allowed-hosts` are mandatory):
 
     ```shell
-    ./bin/kwdb-mcp-server -t http -p 8443 --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem "postgresql://..."
+    ./bin/kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
+      --tls-cert /etc/kwdb-mcp/server.crt --tls-key /run/secrets/server.key \
+      --allowed-hosts mcp.example.com \
+      --auth-token-file /run/secrets/mcp.token \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn \
+      --admin-base-url https://ops.example.com:8443 --admin-ca-file /etc/kwdb-mcp/ops-ca.pem \
+      --admin-credentials-file /run/secrets/admin.json
     ```
 
-Parameters:
+    The MCP endpoint is `https://mcp.example.com:8443/mcp` (the client must trust the server certificate). A non-loopback listener without TLS or without `--allowed-hosts` refuses to start.
 
-- `-t` or `--transport`: Transport type, supports `stdio`, `sse`, `http`.
-  - `stdio`: Standard input/output mode
-  - `sse`: SSE mode (deprecated)
-  - `http`: HTTP mode (recommended)
-- `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
-- `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1`. Use `0.0.0.0` only when remote access is intended.
-- `--allowed-origins`: Optional comma-separated list of exact `Origin` values allowed by the HTTP endpoint (for example `http://localhost:3000,https://client.example.com`). Empty rejects every request that carries an `Origin` header.
-- `--allowed-db-hosts`: Optional comma-separated list of exact target hosts or `host:port` pairs allowed for client-supplied `X-Database-URI` / `X-Admin-Base-URL` targets, including admin URLs derived from client DSNs (for example `db.example.com,admin.example.com:8080,[::1]:26257`). Bare hosts allow every port; IPv6 literals with a port must be bracketed. Empty allows all hosts and logs a warning. Operator-provided DSNs and `--admin-base-url` are trusted and not checked.
-- `--rate-limit-rps`: Sustained `tools/call` rate limit per client key in requests per second, default `20`; `0` disables rate limiting. Applies to all transports; HTTP keys by direct peer IP.
+- Request mode with the default `allowlist` authorization (no startup DSN; clients send the targets and token on every request):
+
+    ```shell
+    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode request --target-authorization allowlist \
+      --allowed-db-hosts db.example.com:26257,ops.example.com:8443
+    ```
+
+    Use `--target-policy-file /etc/kwdb-mcp/targets.json` for cross-host pairing, plaintext exceptions, private CA, or SQL client-certificate rules; see [Security](#security). For a dedicated trusted backend that approves targets itself, select `--target-authorization=delegated` explicitly; `--allowed-db-hosts` may then be omitted or used only to narrow policy.
+
+- `--allowed-origins` is required to allow browser requests that send an `Origin`; pass exact origins, for example `--allowed-origins https://client.example.com`. Empty (default) rejects any request carrying `Origin`. Requests without `Origin` still need the Bearer token.
+- The server derives the admin origin as HTTPS port `8080` on the SQL host when `--admin-base-url` is omitted. Use `--admin-base-url` for a different port/host or an explicitly approved plain HTTP admin endpoint. `query-slow-sql` is SQL-only and needs no admin configuration.
+
+Parameters for HTTP/SSE:
+
+- `-t` or `--transport`: Transport type, supports `stdio`, `sse`, `http`; default `stdio`.
+- `-p` or `--port`: Listening port, default `8080`.
+- `--host`: Bind address for HTTP/SSE, default `127.0.0.1`. Non-loopback binds require `--tls-cert`, `--tls-key`, and non-empty `--allowed-hosts`.
+- `--auth-token-file`: Path to the Bearer token file (or `KWDB_MCP_AUTH_TOKEN_FILE` when omitted). Required for HTTP/SSE; the file needs at least 43 printable characters from a base64 32-byte token and permissions `0400`, `0600`, `0440`, or `0640`.
+- `--allowed-hosts`: Comma-separated exact `Host` names or `host:port` entries accepted by the listener. Required (non-empty) for non-loopback listeners; loopback without it accepts `localhost` and loopback IPs. No wildcards.
+- `--allowed-origins`: Comma-separated exact browser origins (`scheme://host[:port]`); empty rejects every request carrying `Origin`.
+- `--tls-cert` / `--tls-key`: PEM certificate and private key for HTTPS; both must be supplied together. Required for non-loopback HTTP/SSE.
+- `--target-mode`: `fixed` (default) or `request`.
+- `--dsn-file`: Fixed PostgreSQL URI file (one line, regular restricted file), fixed mode only; mutually exclusive with a positional DSN.
+- `--target-authorization`: Request mode only; `allowlist` (default) or `delegated`.
+- `--allowed-db-hosts`: Comma-separated exact SQL/admin hosts or `host:port` entries; required non-empty for request + `allowlist`, optional/narrowing for `delegated`.
+- `--target-policy-file`: Optional request-mode JSON policy file for SQL/admin pairing and TLS rules.
+- `--admin-base-url`, `--admin-ca-file`, `--admin-credentials-file`, `--admin-use-db-credentials`: Fixed-mode admin target, CA, and credentials; see [Admin endpoint credentials and trust](#admin-endpoint-credentials-and-trust). `--admin-credentials-file` and `--admin-use-db-credentials` are mutually exclusive.
+- `--rate-limit-rps`: Sustained `tools/call` rate limit per client key in requests per second, default `20`; `0` disables tool-call rate limiting (authentication remains required).
 - `--rate-limit-burst`: Maximum `tools/call` burst per client key, default `40`; must be at least `1` when `--rate-limit-rps` is greater than `0`.
-- `--tls-cert` / `--tls-key`: Optional. PEM certificate and private key for HTTP mode HTTPS. Both must be set together; only applies when `-t http`.
-- `username`: Username for connecting to the KWDB database.
-- `password`: Password for authentication.
-- `hostname`: IP address of the KWDB database.
-- `port`: Port for connecting to the KWDB database.
-- `database_name`: Name of the KWDB database to access.
-- `sslmode`: SSL mode. Supported values: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. For details, see [SSL Mode Parameters](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0).
-
----
+- `--allowed-db-hosts`, `--target-policy-file`, and request headers are not tool arguments: set targets only in trusted HTTP client configuration, never in prompts or model-supplied values.
 
 #### SSE Mode (Deprecated)
 
 > **Note**
-> 
-> SSE mode is deprecated and will be removed in future releases. Please use HTTP mode if possible.
+>
+> Standalone SSE is deprecated; use Streamable HTTP (`/mcp`) for new integrations. It remains available for legacy clients but uses the same network security requirements as HTTP.
 
-- Run the KWDB MCP Server in SSE mode (or omit `CONNECTION_STRING` for stateless mode; then clients must send `X-Database-URI` with each tool call):
+- Start standalone SSE with Token, Host, and fixed or request target settings:
 
     ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-sse
+    ./bin/kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
     ```
 
-Parameters:
+- The SSE stream endpoint is `/sse`; the message endpoint is advertised as the relative path `/message` on the same scheme, host, and port (no `BASE_URL` setting is used). Clients must send `Authorization: Bearer <token>` on both the `/sse` GET and **every** `/message` POST. Target headers in request mode go on each `/message` POST; they are not inherited from the stream GET.
+- For a non-loopback SSE listener, configure `--tls-cert` and `--tls-key` plus non-empty `--allowed-hosts` as for HTTP; plaintext non-loopback SSE is rejected.
+- SSE is deprecated; do not build new integrations on it. Its tool calls share one rate-limit bucket because the standalone SSE path has no per-client HTTP key.
+- Parameters: `-t` or `--transport`, `-p` or `--port`, `--host`, `--auth-token-file`, `--allowed-hosts`, `--allowed-origins`, `--tls-cert`, `--tls-key`, `--target-mode`, `--dsn-file`, `--target-authorization`, `--allowed-db-hosts`, `--target-policy-file`, `--admin-base-url`, `--admin-ca-file`, `--admin-credentials-file`, `--admin-use-db-credentials`, `--rate-limit-rps`, `--rate-limit-burst` have the same meaning as in HTTP mode. `username`, `password`, `hostname`, `port`, `database_name`, and `sslmode` refer to the fixed PostgreSQL URI.
 
-- `-t` or `--transport`: Transport type, supports `stdio`, `sse`, `http`.
-  - `stdio`: Standard input/output mode
-  - `sse`: SSE mode (deprecated)
-  - `http`: HTTP mode (recommended)
-- `-p` or `--port`: Listening port for KWDB MCP Server, default is `8080`.
-- `--host`: Interface to bind for HTTP/SSE mode, default is `127.0.0.1` (SSE mode is deprecated).
-- `--allowed-db-hosts`: Optional comma-separated exact target hosts / `host:port` pairs for client-supplied `X-Database-URI` and `X-Admin-Base-URL` targets; empty allows all hosts (with a startup warning). See [Security](#security).
-- `--rate-limit-rps` / `--rate-limit-burst`: `tools/call` rate limit per client key, defaults `20` and `40`; RPS `0` disables. SSE has no per-client HTTP key, so all SSE calls share one bucket. See [Security](#security).
-- `username`: Username for connecting to the KWDB database.
-- `password`: Password for authentication.
-- `hostname`: IP address of the KWDB database.
-- `port`: Port for connecting to the KWDB database.
-- `database_name`: Name of the KWDB database to access.
-- `sslmode`: SSL mode. Supported values: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. For details, see [SSL Mode Parameters](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0).
+---
 
 ## Integrate with LLM Agents
 

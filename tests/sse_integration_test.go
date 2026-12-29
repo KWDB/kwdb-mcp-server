@@ -59,22 +59,9 @@ func TestSSEServer(t *testing.T) {
 		t.Logf("Using SSE endpoint: %s", sseURL)
 	}
 
-	// 检查服务器是否正在运行，但不测试SSE端点（因为SSE是长连接）
-	t.Logf("Testing server availability with HTTP GET to message endpoint...")
-	msgURL := baseURL + "/message"
-	resp, err := http.Get(msgURL)
-	if err != nil {
-		t.Logf("Warning: HTTP GET to message endpoint %s failed: %v", msgURL, err)
-		t.Logf("Server may not be running or message endpoint is not accessible")
-	} else {
-		defer resp.Body.Close()
-		statusCode := resp.StatusCode
-		t.Logf("Message endpoint HTTP Status: %d (404是正常的，因为需要sessionId参数)", statusCode)
-	}
-
 	// 创建SSE客户端，明确使用sseURL作为SSE端点
 	t.Logf("Creating SSE client with explicit SSE endpoint: %s", sseURL)
-	c, err := client.NewSSEMCPClient(sseURL)
+	c, err := client.NewSSEMCPClient(sseURL, client.WithHeaders(integrationAuth(t)))
 	if err != nil {
 		t.Fatalf("Failed to create SSE client: %v", err)
 	}

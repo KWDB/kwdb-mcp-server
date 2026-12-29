@@ -24,21 +24,7 @@ import (
 func TestHTTPAnnouncementChannelEmitsHeartbeat(t *testing.T) {
 	t.Setenv("KWDB_HTTP_HEARTBEAT_INTERVAL", "100ms")
 
-	s, err := CreateServer("")
-	if err != nil {
-		t.Fatalf("CreateServer: %v", err)
-	}
-	t.Cleanup(Cleanup)
-
-	addr := reserveLocalAddress(t)
-	go func() {
-		if err := ServeHTTP(s, addr, &HTTPTLSConfig{}); err != nil && !strings.Contains(err.Error(), "Server closed") {
-			t.Errorf("ServeHTTP: %v", err)
-		}
-	}()
-
-	baseURL := waitForHTTPServer(t, addr)
-	httpURL := baseURL + "/mcp"
+	httpURL := startProtocolHTTPServer(t)
 
 	initBody := map[string]any{
 		"jsonrpc": "2.0",
@@ -70,6 +56,7 @@ func TestHTTPAnnouncementChannelEmitsHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
+	req.Header.Set("Authorization", testBearer)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Mcp-Session-Id", sessionID)
 	req.Header.Set("MCP-Protocol-Version", protocolVersion)
@@ -97,7 +84,7 @@ func TestHTTPAnnouncementChannelEmitsHeartbeat(t *testing.T) {
 }
 
 func TestHTTPHeartbeatResponsesAreNotMisclassifiedAsSampling(t *testing.T) {
-	s, err := CreateServer("")
+	s, err := CreateServer(testFixedDSN)
 	if err != nil {
 		t.Fatalf("CreateServer: %v", err)
 	}
@@ -117,7 +104,7 @@ func TestHTTPHeartbeatResponsesAreNotMisclassifiedAsSampling(t *testing.T) {
 	}
 
 	streamable := mcpserver.NewStreamableHTTPServer(
-		s,
+		s.MCPServer,
 		mcpserver.WithStreamableHTTPServer(baseHTTPServer),
 		mcpserver.WithHeartbeatInterval(50*time.Millisecond),
 		mcpserver.WithStreamableHTTPLogger(serverLogger),

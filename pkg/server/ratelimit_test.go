@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -95,31 +93,16 @@ func TestCreateServerRejectsInvalidGuardConfig(t *testing.T) {
 	}
 }
 
-func TestEmptyAllowlistLogsWarning(t *testing.T) {
-	var buf bytes.Buffer
-	original := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(original)
-
-	s, err := CreateServer("")
-	if err != nil {
-		t.Fatalf("CreateServer: %v", err)
-	}
-	defer func() { _ = s.Close() }()
-
-	output := buf.String()
-	if !strings.Contains(output, "WARNING") || !strings.Contains(output, "allowlist is empty") {
-		t.Fatalf("startup log missing empty-allowlist warning: %q", output)
-	}
-	if !strings.Contains(output, "all client-supplied target hosts are allowed") {
-		t.Fatalf("startup log should explain allow-all behavior: %q", output)
+func TestRequestModeRequiresAuthorizationPolicy(t *testing.T) {
+	if _, err := CreateServerWithConfig(ServerConfig{TargetMode: "request"}); err == nil {
+		t.Fatal("request mode implicitly accepted an empty allowlist")
 	}
 }
 
 // callToolWithContext invokes tools/call through the in-process dispatcher
 // with an explicit context, allowing tests to install the same client-IP
 // context value that ServeHTTPWithOptions's HTTPContextFunc injects.
-func callToolWithContext(t *testing.T, s *mcpserver.MCPServer, ctx context.Context, id int) map[string]any {
+func callToolWithContext(t *testing.T, s *Server, ctx context.Context, id int) map[string]any {
 	t.Helper()
 	body := modernRequest(id, "tools/call", map[string]any{
 		"name":      "read-query",
@@ -186,7 +169,7 @@ func assertRateLimited(t *testing.T, response map[string]any) {
 // IP, while calls with no IP (stdio or any transport without a key) share a
 // single bucket.
 func TestToolRateLimitPerClientIPKey(t *testing.T) {
-	s, err := CreateServerWithConfig(ServerConfig{RateLimitRPS: 0.001, RateLimitBurst: 1})
+	s, err := CreateServerWithConfig(ServerConfig{TargetMode: "request", TargetAuthorization: "delegated", RateLimitRPS: 0.001, RateLimitBurst: 1})
 	if err != nil {
 		t.Fatalf("CreateServerWithConfig: %v", err)
 	}
@@ -214,19 +197,7 @@ func TestToolRateLimitPerClientIPKey(t *testing.T) {
 //     trusted for the rate-limit key);
 //   - non-tools/call methods are not rate limited by the SDK hook.
 func TestToolRateLimitHTTPIgnoresForwardedFor(t *testing.T) {
-	s, err := CreateServerWithConfig(ServerConfig{RateLimitRPS: 0.001, RateLimitBurst: 2})
-	if err != nil {
-		t.Fatalf("CreateServerWithConfig: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	addr := reserveLocalAddress(t)
-	go func() {
-		if err := ServeHTTPWithOptions(s, addr, HTTPOptions{}); err != nil && !strings.Contains(err.Error(), "Server closed") {
-			t.Errorf("ServeHTTPWithOptions: %v", err)
-		}
-	}()
-	url := waitForHTTPServer(t, addr) + "/mcp"
+	url := startAuthenticatedServer(t, ServerConfig{TargetMode: "request", TargetAuthorization: "delegated", RateLimitRPS: 0.001, RateLimitBurst: 2}, false) + "/mcp"
 
 	toolCall := func(id int, forwardedFor string) map[string]any {
 		headers := modernHeaders("tools/call", "read-query")
@@ -264,7 +235,7 @@ func TestRateLimitDisabledByDefault(t *testing.T) {
 	if DefaultRateLimitRPS != 20 || DefaultRateLimitBurst != 40 {
 		t.Fatalf("CLI defaults = (%v, %d), want (20, 40)", DefaultRateLimitRPS, DefaultRateLimitBurst)
 	}
-	s, err := CreateServer("")
+	s, err := CreateServerWithConfig(ServerConfig{TargetMode: "request", TargetAuthorization: "delegated"})
 	if err != nil {
 		t.Fatalf("CreateServer: %v", err)
 	}
@@ -274,48 +245,5 @@ func TestRateLimitDisabledByDefault(t *testing.T) {
 	// no-key context all pass admission.
 	for i := 0; i < 10; i++ {
 		assertToolCallAdmitted(t, callToolWithContext(t, s, context.Background(), i+1))
-	}
-}
-
-// TestNoBuiltInAuthenticationHTTP shows that the server itself does not
-// enforce authentication: a request without any Authorization header reaches
-// the MCP tool handler and returns an ordinary tool result. Authentication is
-// delegated to the gateway/reverse proxy in front of this server (see README
-// security notes).
-func TestNoBuiltInAuthenticationHTTP(t *testing.T) {
-	s, err := CreateServerWithConfig(ServerConfig{AllowedDBHosts: "allowed.example.com:26257"})
-	if err != nil {
-		t.Fatalf("CreateServerWithConfig: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	addr := reserveLocalAddress(t)
-	go func() {
-		if err := ServeHTTPWithOptions(s, addr, HTTPOptions{}); err != nil && !strings.Contains(err.Error(), "Server closed") {
-			t.Errorf("ServeHTTPWithOptions: %v", err)
-		}
-	}()
-	url := waitForHTTPServer(t, addr) + "/mcp"
-
-	// Deliberately no Authorization header and no credentials of any kind.
-	status, _, response := postJSONRPC(t, url, modernRequest(1, "tools/call", map[string]any{
-		"name":      "read-query",
-		"arguments": map[string]any{"sql": "SELECT 1"},
-	}), modernHeaders("tools/call", "read-query"))
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		t.Fatalf("server enforced an HTTP auth challenge itself (status %d); auth must be gateway-delegated", status)
-	}
-	if status != http.StatusOK {
-		t.Fatalf("unauthenticated request HTTP status = %d, want 200 to reach MCP handler; response=%#v", status, response)
-	}
-	if _, hasError := response["error"]; hasError {
-		t.Fatalf("unauthenticated request was rejected by a JSON-RPC auth error: %#v", response)
-	}
-	result, ok := response["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("unauthenticated request did not reach tool handler: %#v", response)
-	}
-	if isError, _ := result["isError"].(bool); !isError {
-		t.Fatalf("expected tool-level missing-header error result, got %#v", result)
 	}
 }

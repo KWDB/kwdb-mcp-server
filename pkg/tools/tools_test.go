@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
@@ -58,32 +60,86 @@ func toolNames(registered map[string]*mcpserver.ServerTool) []string {
 	return names
 }
 
-func TestResolveDBTarget_WithHeader(t *testing.T) {
-	// X-Database-URI 优先：有 header 时无论默认池是否初始化，都使用 header 指定库
-	uri, useDefault, missing := resolveDBTarget("postgresql://host/db1", false)
-	if uri != "postgresql://host/db1" || useDefault || missing {
-		t.Errorf("with header and no default pool: got uri=%q useDefault=%v missing=%v", uri, useDefault, missing)
+func TestReadWriteToolsRequireTarget(t *testing.T) {
+	const (
+		defaultPassword = "default-pass"
+		headerPassword  = "header-secret"
+		emptyError      = "missing database target"
+	)
+	headerDSN := "postgresql://header-user:" + headerPassword + "@header.example.com:26257/kwdb?sslmode=disable"
+
+	s := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
+	// Configure legacy defaults to prove they are never used as fallbacks.
+	RegisterToolsWithConfig(s, Config{
+		DefaultDatabaseURI: "postgresql://default-user:" + defaultPassword + "@default.example.com:26257/kwdb?sslmode=disable",
+	})
+	registered := s.ListTools()
+
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{name: "read-query", tool: "read-query", args: map[string]any{"sql": "SELECT 1"}},
+		{name: "write-query", tool: "write-query", args: map[string]any{"sql": "INSERT INTO t VALUES (1)"}},
 	}
 
-	uri, useDefault, missing = resolveDBTarget("postgresql://host/db1", true)
-	if uri != "postgresql://host/db1" || useDefault || missing {
-		t.Errorf("with header and default pool: got uri=%q useDefault=%v missing=%v", uri, useDefault, missing)
-	}
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := registered[tc.tool]
+			if tool == nil {
+				t.Fatalf("tool %q not registered", tc.tool)
+			}
 
-func TestResolveDBTarget_NoHeaderWithDefaultPool(t *testing.T) {
-	// 兼容模式：无 header 但默认池已初始化 → 使用默认池
-	uri, useDefault, missing := resolveDBTarget("", true)
-	if uri != "" || !useDefault || missing {
-		t.Errorf("no header with default pool: got uri=%q useDefault=%v missing=%v", uri, useDefault, missing)
-	}
-}
+			run := func(t *testing.T, ctx context.Context, header bool) {
+				t.Helper()
+				request := mcp.CallToolRequest{Header: http.Header{}}
+				if header {
+					// A raw header must never satisfy the target requirement.
+					request.Header.Set("X-Database-URI", headerDSN)
+				}
+				request.Params.Name = tc.tool
+				request.Params.Arguments = tc.args
 
-func TestResolveDBTarget_NoHeaderNoDefaultPool(t *testing.T) {
-	// 无状态模式：无 header 且无默认池 → 应返回 missing header 错误
-	uri, useDefault, missing := resolveDBTarget("", false)
-	if uri != "" || useDefault || !missing {
-		t.Errorf("no header no default pool: got uri=%q useDefault=%v missing=%v", uri, useDefault, missing)
+				result, err := tool.Handler(ctx, request)
+				if err != nil {
+					t.Fatalf("handler returned transport error: %v", err)
+				}
+				if result == nil || !result.IsError {
+					t.Fatalf("handler did not reject the request without a target: %+v", result)
+				}
+				var text strings.Builder
+				for _, content := range result.Content {
+					if tc, ok := mcp.AsTextContent(content); ok {
+						text.WriteString(tc.Text)
+					}
+				}
+				if !strings.Contains(text.String(), emptyError) {
+					t.Errorf("error text = %q, want %q", text.String(), emptyError)
+				}
+				for _, secret := range []string{headerPassword, defaultPassword} {
+					if strings.Contains(text.String(), secret) {
+						t.Errorf("error text leaked credential material %q: %q", secret, text.String())
+					}
+				}
+			}
+
+			t.Run("no target in context", func(t *testing.T) {
+				run(t, context.Background(), false)
+			})
+			t.Run("nil target in context", func(t *testing.T) {
+				run(t, ctxutil.WithTarget(context.Background(), nil), false)
+			})
+			t.Run("empty DSN in target", func(t *testing.T) {
+				run(t, ctxutil.WithTarget(context.Background(), &ctxutil.Resolved{DSN: "", Request: true}), false)
+			})
+			t.Run("raw header without target context is ignored", func(t *testing.T) {
+				run(t, context.Background(), true)
+			})
+			t.Run("legacy context URI without target is ignored", func(t *testing.T) {
+				run(t, ctxutil.WithDatabaseURI(context.Background(), headerDSN), true)
+			})
+		})
 	}
 }
 
@@ -167,13 +223,13 @@ func TestReadQueryTool_NodeStatementStatisticsSerializes(t *testing.T) {
 	tool := s.ListTools()["read-query"]
 
 	request := mcp.CallToolRequest{Header: http.Header{}}
-	request.Header.Set("X-Database-URI", dbURI)
 	request.Params.Name = "read-query"
 	request.Params.Arguments = map[string]interface{}{
 		"sql": "SELECT * FROM kwdb_internal.node_statement_statistics LIMIT 50",
 	}
 
-	result, err := tool.Handler(context.Background(), request)
+	ctx := ctxutil.WithTarget(context.Background(), &ctxutil.Resolved{DSN: dbURI, Request: true})
+	result, err := tool.Handler(ctx, request)
 	if err != nil {
 		t.Fatalf("read-query should not return transport error: %v", err)
 	}

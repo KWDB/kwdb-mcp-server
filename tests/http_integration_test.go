@@ -16,6 +16,19 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+func integrationAuth(t *testing.T) map[string]string {
+	t.Helper()
+	path := os.Getenv("KWDB_MCP_AUTH_TOKEN_FILE")
+	if path == "" {
+		t.Skip("set KWDB_MCP_AUTH_TOKEN_FILE for network integration tests")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		t.Fatal("invalid integration token file")
+	}
+	return map[string]string{"Authorization": "Bearer " + strings.TrimSpace(string(data))}
+}
+
 func TestHTTPServer(t *testing.T) {
 	if os.Getenv("CI") == "true" {
 		t.Skip("Skipping HTTP integration test in CI environment")
@@ -29,19 +42,8 @@ func TestHTTPServer(t *testing.T) {
 	httpURL := baseURL + "/mcp"
 	t.Logf("Connecting to HTTP server at: %s", httpURL)
 
-	// 检查服务器是否正在运行
-	t.Logf("Testing server availability with HTTP GET to /mcp endpoint...")
-	resp, err := http.Get(httpURL)
-	if err != nil {
-		t.Logf("Warning: HTTP GET to endpoint %s failed: %v", httpURL, err)
-		t.Logf("Server may not be running or endpoint is not accessible")
-	} else {
-		defer resp.Body.Close()
-		t.Logf("HTTP endpoint Status: %d", resp.StatusCode)
-	}
-
 	t.Log("Initializing HTTP client...")
-	httpTransport, err := transport.NewStreamableHTTP(httpURL)
+	httpTransport, err := transport.NewStreamableHTTP(httpURL, transport.WithHTTPHeaders(integrationAuth(t)))
 	if err != nil {
 		t.Fatalf("Failed to create HTTP transport: %v", err)
 	}
@@ -304,7 +306,7 @@ func TestHTTPRepeatedNewConnections(t *testing.T) {
 		dbURI = os.Getenv("CONNECTION_STRING")
 	}
 	for i := 0; i < rounds; i++ {
-		tr, err := transport.NewStreamableHTTP(httpURL)
+		tr, err := transport.NewStreamableHTTP(httpURL, transport.WithHTTPHeaders(integrationAuth(t)))
 		if err != nil {
 			t.Fatalf("round %d: NewStreamableHTTP: %v", i+1, err)
 		}

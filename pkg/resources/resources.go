@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"regexp"
 
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
@@ -14,35 +13,45 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// RegisterStaticResources registers static resources that don't depend on database connection
+// Seams for the target-aware database lookups used by resource handlers.
+// Tests may replace them with canned results that inspect ctxutil.Target.
+var (
+	resourceGetProductInfo         = db.GetProductInfoWithContext
+	resourceGetDatabaseInfoByName  = db.GetDatabaseInfoByNameWithContext
+	resourceGetTableColumns        = db.GetTableColumnsWithContext
+	resourceGetTableMetadata       = db.GetTableMetadataWithContext
+	resourceGetTableExampleQueries = db.GetTableExampleQueriesWithContext
+)
+
+// RegisterStaticResources registers static resources. Product information is
+// the only concrete resource; it is backed by the request-scoped database
+// target when read.
 func RegisterStaticResources(s *server.MCPServer) {
 	RegisterStaticResourcesWithAllowlist(s, nil)
 }
 
-// RegisterStaticResourcesWithAllowlist registers static resources that may
-// resolve a client-supplied X-Database-URI, enforcing the host allowlist
-// before any database connection is attempted.
-func RegisterStaticResourcesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
+// RegisterStaticResourcesWithAllowlist keeps the historical registration
+// signature. Targets are pre-validated by the transport layer and bound to the
+// request context, so the allowlist parameter is not consulted here.
+func RegisterStaticResourcesWithAllowlist(s *server.MCPServer, _ *netguard.Allowlist) {
 	// Register KWDB product info resource
-	registerKWDBProductInfo(s, allowlist)
+	registerKWDBProductInfo(s)
 }
 
-// RegisterDynamicResourceTemplates registers dynamic resource templates and concrete resources
+// RegisterDynamicResourceTemplates registers the stable resource templates.
 func RegisterDynamicResourceTemplates(s *server.MCPServer) {
 	RegisterDynamicResourceTemplatesWithAllowlist(s, nil)
 }
 
-// RegisterDynamicResourceTemplatesWithAllowlist registers dynamic resource
-// templates and concrete resources, enforcing the host allowlist whenever
-// a handler resolves a client-supplied X-Database-URI.
+// RegisterDynamicResourceTemplatesWithAllowlist registers only stable entries
+// and resource templates. It never performs database discovery at startup:
+// the resource directory is identical for every request and works with zero
+// configured data sources. Concrete database and table data is resolved
+// lazily per read using the request-scoped database target.
 func RegisterDynamicResourceTemplatesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) {
 	// Always register template resources first
 	registerDBInfoResourceTemplate(s, allowlist)
 	registerTableResourceTemplate(s)
-
-	// Attempt to dynamically register concrete database and table resources
-	// This provides better UX when database is available, but gracefully falls back to templates
-	registerDynamicDatabaseAndTableResources(s, allowlist)
 }
 
 // RegisterResources maintains compatibility but switches to lazy loading
@@ -50,8 +59,9 @@ func RegisterResources(s *server.MCPServer) error {
 	return RegisterResourcesWithAllowlist(s, nil)
 }
 
-// RegisterResourcesWithAllowlist registers all resources with a target-host
-// allowlist. A nil allowlist preserves the historical allow-all behavior.
+// RegisterResourcesWithAllowlist registers all resources. The allowlist
+// parameter is retained for registration compatibility; target authorization
+// happens before the request reaches these handlers.
 func RegisterResourcesWithAllowlist(s *server.MCPServer, allowlist *netguard.Allowlist) error {
 	RegisterStaticResourcesWithAllowlist(s, allowlist)
 	RegisterDynamicResourceTemplatesWithAllowlist(s, allowlist)
@@ -59,7 +69,7 @@ func RegisterResourcesWithAllowlist(s *server.MCPServer, allowlist *netguard.All
 }
 
 // registerKWDBProductInfo registers information about the KWDB product as a whole
-func registerKWDBProductInfo(s *server.MCPServer, allowlist *netguard.Allowlist) {
+func registerKWDBProductInfo(s *server.MCPServer) {
 
 	fixedURI := "kwdb://product_info"
 
@@ -73,33 +83,20 @@ func registerKWDBProductInfo(s *server.MCPServer, allowlist *netguard.Allowlist)
 
 	// Add KWDB product info resource handler
 	s.AddResource(kwdbInfoResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-		var productInfo interface{}
-
-		// HTTP 多租户模式下，如果有 X-Database-URI，则优先使用该库获取产品信息；
-		// 其它模式下或无 Header 时，回退到默认连接池。
-		dbURI := ctxutil.GetDatabaseURI(ctx)
-		var (
-			dbProductInfo db.ProductInfo
-			err           error
-		)
-		if dbURI != "" {
-			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
-				return nil, fmt.Errorf("failed to retrieve KWDB product information: %w", err)
-			}
-			dbProductInfo, err = db.GetProductInfoWithURI(ctx, dbURI)
-		} else {
-			dbProductInfo, err = db.GetProductInfo()
+		// Product information is read from the database target bound to this
+		// request. Never fall back to a default connection.
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
+			return nil, fmt.Errorf("failed to retrieve KWDB product information: %w", err)
 		}
+
+		dbProductInfo, err := resourceGetProductInfo(ctx)
 		if err != nil {
 			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to retrieve KWDB product information: %v", err)
-		} else {
-			// Use database information and mark as connected
-			productInfo = dbProductInfo
+			return nil, fmt.Errorf("failed to retrieve KWDB product information: %w", err)
 		}
 
 		// Convert to JSON string
-		infoJSON, err := json.MarshalIndent(productInfo, "", "  ")
+		infoJSON, err := json.MarshalIndent(dbProductInfo, "", "  ")
 		if err != nil {
 			// Return error directly instead of wrapping in JSON content
 			return nil, fmt.Errorf("failed to marshal KWDB product information: %v", err)
@@ -111,182 +108,6 @@ func registerKWDBProductInfo(s *server.MCPServer, allowlist *netguard.Allowlist)
 				URI:      fixedURI,
 				MIMEType: "application/json",
 				Text:     string(infoJSON),
-			},
-		}, nil
-	})
-}
-
-// registerDynamicDatabaseAndTableResources 动态注册数据库和表资源
-func registerDynamicDatabaseAndTableResources(s *server.MCPServer, allowlist *netguard.Allowlist) {
-	// Try to register concrete table resources if database is available
-	if tables, err := db.GetTablesWithContext(context.Background()); err == nil {
-		// Successfully registered specific table resources
-		for _, tableName := range tables {
-			registerTableResource(s, tableName)
-		}
-	}
-	// Try to register concrete database resources if database is available
-	if databases, err := db.GetDatabases(); err == nil {
-		// Successfully registered specific database resources
-		for _, dbName := range databases {
-			registerSpecificDBInfoResource(s, dbName, allowlist)
-		}
-	}
-}
-
-// registerSpecificDBInfoResource registers a resource for a specific database
-func registerSpecificDBInfoResource(s *server.MCPServer, dbName string, allowlist *netguard.Allowlist) {
-
-	fixedURI := fmt.Sprintf("kwdb://db_info/%s", dbName)
-
-	// Create database info resource
-	dbInfoResource := mcp.NewResource(
-		fixedURI,
-		fmt.Sprintf("KWDB (KaiwuDB) Database: %s", dbName),
-		mcp.WithResourceDescription(fmt.Sprintf("Information about the KWDB (KaiwuDB) database: %s", dbName)),
-		mcp.WithMIMEType("application/json"),
-	)
-
-	// Add database info resource handler
-	s.AddResource(dbInfoResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-		// Get database info
-		dbURI := ctxutil.GetDatabaseURI(ctx)
-		var (
-			dbInfo db.DatabaseInfo
-			err    error
-		)
-		if dbURI != "" {
-			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
-				return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
-			}
-			dbInfo, err = db.GetDatabaseInfoByNameWithURI(ctx, dbURI, dbName)
-		} else {
-			dbInfo, err = db.GetDatabaseInfoByName(dbName)
-		}
-		if err != nil {
-			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to retrieve database information for '%s': %v", dbName, err)
-		}
-
-		// Convert to JSON string
-		dbInfoJSON, err := json.MarshalIndent(dbInfo, "", "  ")
-		if err != nil {
-			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to marshal database information for '%s': %v", dbName, err)
-		}
-
-		// Return database info as JSON
-		return []mcp.ResourceContents{
-			mcp.TextResourceContents{
-				URI:      fixedURI,
-				MIMEType: "application/json",
-				Text:     string(dbInfoJSON),
-			},
-		}, nil
-	})
-}
-
-// registerTableResource registers a resource for a specific table
-func registerTableResource(s *server.MCPServer, tableName string) {
-	// 为特定表创建固定 URI
-	fixedURI := fmt.Sprintf("kwdb://table/%s", tableName)
-
-	// Create table resource
-	tableResource := mcp.NewResource(
-		fixedURI,
-		fmt.Sprintf("Table: %s", tableName),
-		mcp.WithResourceDescription(fmt.Sprintf("Schema of the %s table in KWDB (KaiwuDB)", tableName)),
-		mcp.WithMIMEType("application/json"),
-	)
-
-	// Add table resource handler
-	s.AddResource(tableResource, func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-		// Get table columns
-		tableInfo, err := db.GetTableColumnsWithContext(ctx, tableName)
-		if err != nil {
-			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to get table schema for '%s': %v", tableName, err)
-		}
-
-		// Get table metadata including indexes and primary key
-		tableMetadata, err := db.GetTableMetadata(tableName)
-		if err != nil {
-			// Log the error but continue without metadata
-			log.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
-			tableMetadata = map[string]interface{}{}
-		}
-
-		// Get example queries from the database
-		exampleQueries, err := db.GetTableExampleQueries(tableName)
-		if err != nil {
-			// Log the error but continue
-			log.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
-			exampleQueries = map[string][]string{
-				"read":  {},
-				"write": {},
-			}
-		}
-
-		// Standardized response
-		response := map[string]interface{}{
-			"status": "success",
-			"type":   "table_schema",
-			"data": map[string]interface{}{
-				"table_name":            tableName,
-				"columns":               tableInfo,
-				"read_example_queries":  exampleQueries["read"],
-				"write_example_queries": exampleQueries["write"],
-			},
-			"error": nil,
-		}
-
-		// Add metadata to the response
-		if tableMetadata != nil {
-			dataMap := response["data"].(map[string]interface{})
-
-			// Add table_type if available
-			if tableType, ok := tableMetadata["table_type"]; ok {
-				dataMap["table_type"] = tableType
-			}
-
-			// Add comment if available
-			if comment, ok := tableMetadata["comment"]; ok {
-				dataMap["comment"] = comment
-			}
-
-			// Add storage_engine if available
-			if storageEngine, ok := tableMetadata["storage_engine"]; ok {
-				dataMap["storage_engine"] = storageEngine
-			}
-
-			// Add primary_key if available
-			if primaryKey, ok := tableMetadata["primary_key"]; ok {
-				dataMap["primary_key"] = primaryKey
-			}
-
-			// Add indexes if available
-			if indexes, ok := tableMetadata["indexes"]; ok {
-				dataMap["indexes"] = indexes
-			}
-
-			// Add partition_info if available
-			if partitionInfo, ok := tableMetadata["partition_info"]; ok {
-				dataMap["partition_info"] = partitionInfo
-			}
-		}
-
-		// Convert table schema to JSON
-		schemaJSON, err := json.MarshalIndent(response, "", "  ")
-		if err != nil {
-			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to serialize table schema for '%s': %v", tableName, err)
-		}
-
-		return []mcp.ResourceContents{
-			mcp.TextResourceContents{
-				URI:      fixedURI,
-				MIMEType: "application/json",
-				Text:     string(schemaJSON),
 			},
 		}, nil
 	})
@@ -320,7 +141,7 @@ func extractParamFromURI(uri, template string, paramName string) (string, error)
 }
 
 // registerDBInfoResourceTemplate registers the database info resource template
-func registerDBInfoResourceTemplate(s *server.MCPServer, allowlist *netguard.Allowlist) {
+func registerDBInfoResourceTemplate(s *server.MCPServer, _ *netguard.Allowlist) {
 	// 模板 URI
 	templateURI := "kwdb://db_info/{database_name}"
 
@@ -348,23 +169,16 @@ func registerDBInfoResourceTemplate(s *server.MCPServer, allowlist *netguard.All
 			return nil, fmt.Errorf("invalid URI format for database info: %v", extractErr)
 		}
 
-		// Get database info
-		dbURI := ctxutil.GetDatabaseURI(ctx)
-		var (
-			dbInfo db.DatabaseInfo
-			err    error
-		)
-		if dbURI != "" {
-			if err := allowlist.ValidateDatabaseURI(dbURI); err != nil {
-				return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
-			}
-			dbInfo, err = db.GetDatabaseInfoByNameWithURI(ctx, dbURI, dbName)
-		} else {
-			dbInfo, err = db.GetDatabaseInfoByName(dbName)
+		// Database metadata is read from the database target bound to this
+		// request. Never fall back to a default connection.
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
+			return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
 		}
+
+		dbInfo, err := resourceGetDatabaseInfoByName(ctx, dbName)
 		if err != nil {
 			// Return error directly instead of wrapping in JSON content
-			return nil, fmt.Errorf("failed to retrieve database information for '%s': %v", dbName, err)
+			return nil, fmt.Errorf("failed to retrieve database information for '%s': %w", dbName, err)
 		}
 
 		// Convert to JSON string
@@ -411,25 +225,29 @@ func registerTableResourceTemplate(s *server.MCPServer) {
 			return nil, fmt.Errorf("invalid URI format for table resource: %v", err)
 		}
 
+		// Every lookup below reads from the same request-scoped database
+		// target. Never fall back to a default connection.
+		if err := ctxutil.RequireDatabase(ctx); err != nil {
+			return nil, fmt.Errorf("failed to get table schema for '%s': %w", tableName, err)
+		}
+
 		// 延迟加载：在调用时才获取表结构
-		tableInfo, err := db.GetTableColumnsWithContext(ctx, tableName)
+		tableInfo, err := resourceGetTableColumns(ctx, tableName)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get table schema for '%s': %v", tableName, err)
+			return nil, fmt.Errorf("failed to get table schema for '%s': %w", tableName, err)
 		}
 
 		// Get table metadata including indexes and primary key
-		tableMetadata, err := db.GetTableMetadata(tableName)
+		tableMetadata, err := resourceGetTableMetadata(ctx, tableName)
 		if err != nil {
-			// Log the error but continue without metadata
-			log.Printf("Warning: Failed to get metadata for table %s: %v\n", tableName, err)
+			// Continue without metadata; the schema itself is still useful.
 			tableMetadata = map[string]interface{}{}
 		}
 
 		// Get example queries from the database
-		exampleQueries, err := db.GetTableExampleQueries(tableName)
+		exampleQueries, err := resourceGetTableExampleQueries(ctx, tableName)
 		if err != nil {
-			// Log the error but continue
-			log.Printf("Warning: Failed to get example queries for table %s: %v\n", tableName, err)
+			// Continue without examples.
 			exampleQueries = map[string][]string{
 				"read":  {},
 				"write": {},

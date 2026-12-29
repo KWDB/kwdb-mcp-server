@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -14,122 +16,137 @@ import (
 )
 
 func main() {
-	// Define command line parameters
-	var transport string
-	var port string
-	var tlsCertFile string
-	var tlsKeyFile string
-	var adminBaseURL string
-	var host string
-	var allowedOrigins string
-	var allowedDBHosts string
-	var rateLimitRPS float64
-	var rateLimitBurst int
+	if err := run(os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(args []string) error {
+	var c server.ServerConfig
+	var opts server.HTTPOptions
+	var transport, host, origins, hosts, dsnFile string
+	var port int
 	var showVersion bool
-
-	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse, or http)")
-	flag.StringVar(&transport, "transport", "stdio", "Transport type (stdio, sse, or http)")
-	flag.StringVar(&port, "p", "8080", "Port to listen on for HTTP/SSE mode")
-	flag.StringVar(&port, "port", "8080", "Port to listen on for HTTP/SSE mode")
-	flag.StringVar(&host, "host", "127.0.0.1", "Host or interface to bind for HTTP/SSE mode (use 0.0.0.0 to listen on all interfaces)")
-	flag.StringVar(&allowedOrigins, "allowed-origins", "", "Comma-separated exact Origins allowed to call the HTTP endpoint (e.g. http://localhost:3000); empty rejects every request carrying an Origin header")
-	flag.StringVar(&allowedDBHosts, "allowed-db-hosts", "", "Comma-separated exact target hosts (or host:port) allowed for client-supplied X-Database-URI/X-Admin-Base-URL and admin URLs derived from client DSNs (e.g. db.example.com,admin.example.com:8080,[::1]:26257); empty allows all hosts and logs a warning. Does not restrict operator-provided DSNs/flags")
-	flag.Float64Var(&rateLimitRPS, "rate-limit-rps", server.DefaultRateLimitRPS, "Sustained tools/call rate limit per client IP in requests per second; 0 disables rate limiting")
-	flag.IntVar(&rateLimitBurst, "rate-limit-burst", server.DefaultRateLimitBurst, "Maximum burst of tools/call requests per client IP (must be >= 1 when --rate-limit-rps > 0)")
-	flag.StringVar(&tlsCertFile, "tls-cert", "", "TLS certificate file for HTTP mode (requires --tls-key)")
-	flag.StringVar(&tlsKeyFile, "tls-key", "", "TLS private key file for HTTP mode (requires --tls-cert)")
-	flag.StringVar(&adminBaseURL, "admin-base-url", "", "Default KWDB admin HTTP base URL for query-metrics (e.g. http://10.180.153.130:8081). Lower priority than per-request X-Admin-Base-URL header; higher priority than DB URL derivation.")
-	flag.BoolVar(&showVersion, "v", false, "Show version information")
-	flag.BoolVar(&showVersion, "version", false, "Show version information")
-
-	// Parse command line parameters
-	flag.Parse()
-
-	// Check if version flag is set
+	tls := &server.HTTPTLSConfig{}
+	opts.TLS = tls
+	f := flag.NewFlagSet("kwdb-mcp-server", flag.ContinueOnError)
+	f.StringVar(&transport, "t", "stdio", "Transport: stdio, http or sse")
+	f.StringVar(&transport, "transport", "stdio", "Transport: stdio, http or sse")
+	f.IntVar(&port, "p", 8080, "HTTP/SSE port")
+	f.IntVar(&port, "port", 8080, "HTTP/SSE port")
+	f.StringVar(&host, "host", "127.0.0.1", "HTTP/SSE bind address; non-loopback requires TLS and allowed-hosts")
+	f.StringVar(&hosts, "allowed-hosts", "", "Comma-separated accepted HTTP Host names or host:port entries")
+	f.StringVar(&origins, "allowed-origins", "", "Exact comma-separated browser origins; empty denies requests with Origin")
+	f.StringVar(&opts.AuthTokenFile, "auth-token-file", "", "HTTP/SSE Bearer token file (or KWDB_MCP_AUTH_TOKEN_FILE)")
+	f.StringVar(&tls.CertFile, "tls-cert", "", "MCP TLS certificate file")
+	f.StringVar(&tls.KeyFile, "tls-key", "", "MCP TLS private key file")
+	f.StringVar(&dsnFile, "dsn-file", "", "Fixed PostgreSQL URI file instead of positional DSN")
+	f.StringVar(&c.TargetMode, "target-mode", "fixed", "Database target: fixed or request")
+	f.StringVar(&c.TargetAuthorization, "target-authorization", "", "Request target approval: allowlist (default) or delegated (dedicated trusted backend only)")
+	f.StringVar(&c.AllowedDBHosts, "allowed-db-hosts", "", "Comma-separated SQL and admin hosts or host:port entries; required for allowlist")
+	f.StringVar(&c.TargetPolicyFile, "target-policy-file", "", "Request SQL/admin pairing and TLS policy JSON")
+	f.StringVar(&c.DefaultAdminBaseURL, "admin-base-url", "", "Fixed admin origin; defaults to HTTPS on SQL host port 8080")
+	f.StringVar(&c.AdminCAFile, "admin-ca-file", "", "Trusted admin CA bundle (PEM)")
+	f.StringVar(&c.AdminCredentialsFile, "admin-credentials-file", "", "Fixed HTTPS admin credential JSON file")
+	f.BoolVar(&c.AdminUseDBCredentials, "admin-use-db-credentials", false, "Explicitly allow fixed SQL credentials for the bound HTTPS admin origin")
+	f.Float64Var(&c.RateLimitRPS, "rate-limit-rps", server.DefaultRateLimitRPS, "Client IP tools/call requests per second; zero disables")
+	f.IntVar(&c.RateLimitBurst, "rate-limit-burst", server.DefaultRateLimitBurst, "Tool request burst per client IP")
+	f.BoolVar(&showVersion, "v", false, "Print version")
+	f.BoolVar(&showVersion, "version", false, "Print version")
+	if err := f.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return errors.New("invalid arguments")
+	}
 	if showVersion {
 		fmt.Printf("KWDB MCP Server %s\n", version.Version)
-		os.Exit(0)
+		return nil
 	}
-
-	// Check if port is valid
-	portNum, err := strconv.Atoi(port)
-	if err != nil || port == "" || port[0] == '-' || portNum < 0 || portNum > 65535 {
-		log.Fatalf("Invalid port: %s (must be 0-65535)", port)
-	}
-	if strings.TrimSpace(host) == "" {
-		log.Fatalf("Invalid host: must not be empty")
-	}
-	addr := net.JoinHostPort(host, port)
-	if err := server.ValidateRateLimit(rateLimitRPS, rateLimitBurst); err != nil {
-		log.Fatalf("Invalid rate limit configuration: %v", err)
-	}
-
-	// Get remaining non-flag arguments (optional connection string)
-	args := flag.Args()
-	var connectionString string
-	if len(args) > 0 {
-		connectionString = args[0]
-	}
-
-	// Create server - if connectionString is empty, tools must use X-Database-URI
-	s, err := server.CreateServerWithConfig(server.ServerConfig{
-		ConnectionString:    connectionString,
-		DefaultAdminBaseURL: adminBaseURL,
-		DefaultDatabaseURI:  connectionString,
-		AllowedDBHosts:      allowedDBHosts,
-		RateLimitRPS:        rateLimitRPS,
-		RateLimitBurst:      rateLimitBurst,
+	var invalid string
+	f.Visit(func(v *flag.Flag) {
+		if strings.TrimSpace(v.Value.String()) == "" && v.Name != "allowed-origins" {
+			invalid = v.Name
+		}
 	})
-	if err != nil {
-		log.Fatalf("Failed to create server: %v", err)
+	if invalid != "" {
+		return fmt.Errorf("--%s must not be empty", invalid)
 	}
-	// Stop any rate-limit reaper goroutine owned by the MCP server.
-	defer func() { _ = s.Close() }()
-	defer server.Cleanup()
-
-	// Start server based on transport type
 	transport = strings.ToLower(transport)
-	httpTLSConfig := &server.HTTPTLSConfig{
-		CertFile: tlsCertFile,
-		KeyFile:  tlsKeyFile,
-	}
-
 	switch transport {
 	case "stdio":
-		log.Println("Starting MCP server with stdio transport...")
-		if err := server.ServeStdio(s); err != nil {
-			log.Fatalf("Failed to start stdio server: %v", err)
+		if c.TargetMode != "fixed" {
+			return errors.New("stdio requires --target-mode=fixed")
 		}
-	case "sse":
-		baseURL := os.Getenv("BASE_URL")
-		if baseURL == "" {
-			baseURL = "http://" + net.JoinHostPort("localhost", port)
+		if opts.AuthTokenFile != "" || tls.CertFile != "" || tls.KeyFile != "" || hosts != "" || origins != "" {
+			return errors.New("network options require http or sse")
 		}
-		log.Printf("Starting MCP server with SSE transport on %s...", addr)
-		if err := server.ServeSSE(s, addr, baseURL); err != nil {
-			log.Fatalf("Failed to start SSE server: %v", err)
+	case "http", "sse":
+		if opts.AuthTokenFile == "" {
+			opts.AuthTokenFile = os.Getenv("KWDB_MCP_AUTH_TOKEN_FILE")
 		}
-	case "http":
-		// TLS flags only apply to HTTP transport; validate here so stdio/sse are unaffected.
-		if err := httpTLSConfig.Validate(); err != nil {
-			log.Fatalf("Invalid HTTP TLS configuration: %v", err)
+		if hosts != "" {
+			opts.AllowedHosts = strings.Split(hosts, ",")
 		}
-		protocol := "HTTP"
-		if httpTLSConfig.Enabled() {
-			protocol = "HTTPS"
-		}
-		origins, err := server.ParseAllowedOrigins(allowedOrigins)
+		var err error
+		opts.AllowedOrigins, err = server.ParseAllowedOrigins(origins)
 		if err != nil {
-			log.Fatalf("Invalid allowed origins: %v", err)
-		}
-		log.Printf("Starting MCP server with %s transport on %s...", protocol, addr)
-		if err := server.ServeHTTPWithOptions(s, addr, server.HTTPOptions{
-			TLS:            httpTLSConfig,
-			AllowedOrigins: origins,
-		}); err != nil {
-			log.Fatalf("Failed to start HTTP server: %v", err)
+			return errors.New("invalid --allowed-origins")
 		}
 	default:
-		log.Fatalf("Unknown transport type: %s. Use 'stdio', 'sse', or 'http'", transport)
+		return errors.New("use stdio, http or sse")
 	}
+	if port < 0 || port > 65535 {
+		return errors.New("invalid port")
+	}
+	if f.NArg() > 1 || (f.NArg() > 0 && dsnFile != "") {
+		return errors.New("use one positional DSN or --dsn-file after all other flags, not both")
+	}
+	if c.TargetMode != "fixed" && (f.NArg() > 0 || dsnFile != "") {
+		return errors.New("request mode does not accept startup DSNs")
+	}
+	if dsnFile != "" {
+		dsn, err := readDSN(dsnFile)
+		if err != nil {
+			return err
+		}
+		c.ConnectionString = dsn
+	} else {
+		c.ConnectionString = f.Arg(0)
+	}
+	s, err := server.CreateServerWithConfig(c)
+	if err != nil {
+		return err
+	}
+	defer server.Cleanup()
+	defer s.Close()
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	switch transport {
+	case "stdio":
+		return server.ServeStdio(s)
+	case "sse":
+		return server.ServeSSEWithOptions(s, addr, opts)
+	default:
+		return server.ServeHTTPWithOptions(s, addr, opts)
+	}
+}
+
+func readDSN(path string) (string, error) {
+	bad := errors.New("--dsn-file requires a restricted regular file containing one database URI")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0037 != 0 {
+		return "", bad
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", bad
+	}
+	defer f.Close()
+	const limit = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	line := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+	if err != nil || len(raw) > limit || line == "" || strings.ContainsAny(line, "\r\n\x00") || line != strings.TrimSpace(line) {
+		return "", bad
+	}
+	return line, nil
 }

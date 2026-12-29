@@ -9,9 +9,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
+
+func slowSQLTargetContext(dsn string) context.Context {
+	return ctxutil.WithTarget(context.Background(), &ctxutil.Resolved{DSN: dsn, Request: true})
+}
 
 // TestValidateSlowSQLInput pins the spec contract for the `query-slow-sql`
 // input payload: the zero value means "defaults" (top 10, no latency floor,
@@ -477,7 +482,7 @@ func TestFilterAndSortStatements(t *testing.T) {
 }
 
 // TestExecuteSlowSQLQuery exercises executeSlowSQLQuery against the
-// slowSQLExecuteQueryFn seam (default: db.GetMultiPoolManager, stubbed
+// slowSQLExecuteQueryFn seam (default: target-aware db query, stubbed
 // here). The SQL-only path (bugfix-2026-08-07) replaces the legacy
 // `/_status/statements` admin endpoint. Each sub-test installs a stub
 // that returns canned rows shaped like kwdb_internal.node_statement_statistics
@@ -488,8 +493,8 @@ func TestFilterAndSortStatements(t *testing.T) {
 //     single 250ms survivor by service_lat desc.
 //   - Latency unit conversion (seconds → ms) for all three latency cols.
 //   - count column flows through as int64.
-//   - SlowSQL executor fails fast when X-Database-URI is empty (SQL-only
-//     path has no admin URL fallback).
+//   - SlowSQL executor fails fast when the request has no approved database
+//     target (missing ctx target or empty DSN).
 //   - SlowSQL executor surfaces DB errors wrapped with the source table
 //     name so operators can tell which system catalog is missing.
 func TestExecuteSlowSQLQuery(t *testing.T) {
@@ -520,7 +525,7 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 
 	t.Run("filter 100ms drops low-latency row, latency converted to ms", func(t *testing.T) {
 		prev := slowSQLExecuteQueryFn
-		slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
 			// Validate args passed through.
 			if len(args) != 2 {
 				t.Fatalf("args = %d, want 2 (min_latency_seconds, limit)", len(args))
@@ -542,8 +547,8 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 		}
 		defer func() { slowSQLExecuteQueryFn = prev }()
 
-		got, err := executeSlowSQLQuery(context.Background(),
-			slowSqlInput{MinLatencyMS: 100}, dbURL)
+		got, err := executeSlowSQLQuery(slowSQLTargetContext(dbURL),
+			slowSqlInput{MinLatencyMS: 100})
 		if err != nil {
 			t.Fatalf("executeSlowSQLQuery unexpected error: %v", err)
 		}
@@ -561,27 +566,50 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("missing X-Database-URI returns explicit error", func(t *testing.T) {
-		got, err := executeSlowSQLQuery(context.Background(), slowSqlInput{}, "")
-		if err == nil {
-			t.Fatal("expected error for missing X-Database-URI, got nil")
+	t.Run("missing database target returns explicit error", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ctx  context.Context
+		}{
+			{name: "no target", ctx: context.Background()},
+			{name: "nil target", ctx: ctxutil.WithTarget(context.Background(), nil)},
+			{name: "empty DSN", ctx: slowSQLTargetContext("")},
 		}
-		if !strings.Contains(err.Error(), "X-Database-URI") {
-			t.Fatalf("error = %q, should mention X-Database-URI", err.Error())
-		}
-		if got != nil {
-			t.Fatalf("result = %v, want nil on error", got)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				calls := 0
+				prev := slowSQLExecuteQueryFn
+				slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
+					calls++
+					return nil, nil
+				}
+				defer func() { slowSQLExecuteQueryFn = prev }()
+
+				got, err := executeSlowSQLQuery(tc.ctx, slowSqlInput{})
+				if err == nil {
+					t.Fatal("expected error for missing database target, got nil")
+				}
+				if !strings.Contains(err.Error(), "missing database target") {
+					t.Fatalf("error = %q, should mention missing database target", err.Error())
+				}
+				if got != nil {
+					t.Fatalf("result = %v, want nil on error", got)
+				}
+				if calls != 0 {
+					t.Fatalf("SQL executor was invoked %d times without a database target", calls)
+				}
+			})
 		}
 	})
 
 	t.Run("underlying SQL error is wrapped with the source table name", func(t *testing.T) {
 		prev := slowSQLExecuteQueryFn
-		slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
 			return nil, fmt.Errorf("relation \"kwdb_internal.node_statement_statistics\" does not exist")
 		}
 		defer func() { slowSQLExecuteQueryFn = prev }()
 
-		_, err := executeSlowSQLQuery(context.Background(), slowSqlInput{}, dbURL)
+		_, err := executeSlowSQLQuery(slowSQLTargetContext(dbURL), slowSqlInput{})
 		if err == nil {
 			t.Fatal("expected error from stub, got nil")
 		}
@@ -592,7 +620,7 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 
 	t.Run("sort_by=count reorders by count desc and converts latencies from seconds", func(t *testing.T) {
 		prev := slowSQLExecuteQueryFn
-		slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
 			if !strings.Contains(query, "ORDER BY count DESC") {
 				t.Fatalf("query does not use count sort: %q", query)
 			}
@@ -600,8 +628,8 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 		}
 		defer func() { slowSQLExecuteQueryFn = prev }()
 
-		got, err := executeSlowSQLQuery(context.Background(),
-			slowSqlInput{SortBy: "count"}, dbURL)
+		got, err := executeSlowSQLQuery(slowSQLTargetContext(dbURL),
+			slowSqlInput{SortBy: "count"})
 		if err != nil {
 			t.Fatalf("executeSlowSQLQuery unexpected error: %v", err)
 		}
@@ -626,10 +654,9 @@ func TestExecuteSlowSQLQuery(t *testing.T) {
 // query-slow-sql tool: the descriptor must appear under the exact canonical
 // name, the input schema must contain the three documented optional
 // fields, and the handler must bind `limit`/`min_latency_ms`/`sort_by`
-// exactly while honouring the X-Admin-Base-URL / X-Database-URI request
-// headers. The handler is driven end-to-end against a fake admin endpoint
-// so a schema vs. bind mismatch shows up immediately as wrong query
-// behaviour.
+// exactly while consuming the request-scoped database target from context
+// (raw request headers are ignored). The SQL executor seam is stubbed so a
+// schema vs. bind mismatch or target-routing mistake shows up immediately.
 func TestRegisterQuerySlowSqlTool(t *testing.T) {
 	s := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
 	registerQuerySlowSqlTool(s, "")
@@ -721,16 +748,18 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 
 	t.Run("handler binds limit/min_latency_ms/sort_by and queries the system table", func(t *testing.T) {
 		var (
-			calls       atomic.Int32
-			gotQuery    string
-			gotDBURL    string
-			gotArgCount int
+			calls        atomic.Int32
+			gotQuery     string
+			gotTargetDSN string
+			gotArgCount  int
 		)
 		prev := slowSQLExecuteQueryFn
-		slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
 			calls.Add(1)
 			gotQuery = query
-			gotDBURL = dbURL
+			if tgt := ctxutil.Target(ctx); tgt != nil {
+				gotTargetDSN = tgt.DSN
+			}
 			gotArgCount = len(args)
 			return []map[string]interface{}{
 				{
@@ -744,15 +773,19 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		}
 		defer func() { slowSQLExecuteQueryFn = prev }()
 
+		const (
+			targetDSN = "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable"
+			headerDSN = "postgresql://attacker:header-secret@header.example.com:26257/kwdb?sslmode=disable"
+		)
 		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Database-URI", "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable")
+		req.Header.Set("X-Database-URI", headerDSN)
 		req.Params.Arguments = map[string]any{
 			"limit":          5,
 			"min_latency_ms": 50.0,
 			"sort_by":        "run_lat",
 		}
 
-		res, err := got.Handler(context.Background(), req)
+		res, err := got.Handler(slowSQLTargetContext(targetDSN), req)
 		if err != nil {
 			t.Fatalf("handler returned a transport error: %v", err)
 		}
@@ -762,8 +795,11 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		if calls.Load() != 1 {
 			t.Fatalf("SQL call count = %d, want 1", calls.Load())
 		}
-		if gotDBURL != "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable" {
-			t.Fatalf("DB URL passed through = %q, want X-Database-URI value", gotDBURL)
+		if gotTargetDSN != targetDSN {
+			t.Fatalf("target DSN in executor ctx = %q, want request-scoped target DSN", gotTargetDSN)
+		}
+		if strings.Contains(gotTargetDSN, "header.example.com") {
+			t.Fatalf("executor used raw request header DSN %q", gotTargetDSN)
 		}
 		if !strings.Contains(gotQuery, "ORDER BY run_lat_avg DESC") {
 			t.Fatalf("query did not embed run_lat sort: %q", gotQuery)
@@ -827,7 +863,7 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		}
 
 		prev := slowSQLExecuteQueryFn
-		slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
 			return rows, nil
 		}
 		defer func() { slowSQLExecuteQueryFn = prev }()
@@ -835,9 +871,8 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		// Arguments deliberately left nil: this is the "call the tool with
 		// no arguments" path the spec's 默认查询 scenario pins.
 		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Database-URI", "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable")
 
-		res, err := got.Handler(context.Background(), req)
+		res, err := got.Handler(slowSQLTargetContext("postgresql://root@db.example.com:26257/kwdb?sslmode=disable"), req)
 		if err != nil {
 			t.Fatalf("handler returned a transport error: %v", err)
 		}
@@ -896,27 +931,50 @@ func TestRegisterQuerySlowSqlTool(t *testing.T) {
 		}
 	})
 
-	t.Run("handler wraps missing X-Database-URI as MCP error", func(t *testing.T) {
-		// bugfix-2026-08-07: slow-sql is SQL-only — empty X-Database-URI
-		// yields an explicit error mentioning the header name, so the
-		// operator knows which request header is required.
-		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Params.Arguments = map[string]any{}
+	t.Run("handler wraps missing database target as MCP error", func(t *testing.T) {
+		calls := 0
+		prev := slowSQLExecuteQueryFn
+		slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
+			calls++
+			return nil, nil
+		}
+		defer func() { slowSQLExecuteQueryFn = prev }()
 
-		res, err := got.Handler(context.Background(), req)
-		if err != nil {
-			t.Fatalf("handler should wrap the failure in the result, got transport error: %v", err)
-		}
-		if !res.IsError {
-			t.Fatalf("handler should have reported an error result for missing X-Database-URI, got %+v",
-				res.Content)
-		}
-		text, ok := mcp.AsTextContent(res.Content[0])
-		if !ok {
-			t.Fatalf("error result content[0] = %T, want mcp.TextContent", res.Content[0])
-		}
-		if !strings.Contains(text.Text, "X-Database-URI") {
-			t.Fatalf("error text %q should mention X-Database-URI", text.Text)
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{name: "no target", ctx: context.Background()},
+			{name: "empty DSN", ctx: slowSQLTargetContext("")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// A raw header carrying a DSN must not satisfy the target.
+				req := mcp.CallToolRequest{Header: http.Header{}}
+				req.Header.Set("X-Database-URI", "postgresql://root:test-password@db.example.com:26257/kwdb?sslmode=disable")
+				req.Params.Arguments = map[string]any{}
+
+				res, err := got.Handler(tc.ctx, req)
+				if err != nil {
+					t.Fatalf("handler should wrap the failure in the result, got transport error: %v", err)
+				}
+				if res == nil || !res.IsError {
+					t.Fatalf("handler should have reported an error result for missing database target, got %+v",
+						res)
+				}
+				text, ok := mcp.AsTextContent(res.Content[0])
+				if !ok {
+					t.Fatalf("error result content[0] = %T, want mcp.TextContent", res.Content[0])
+				}
+				if !strings.Contains(text.Text, "missing database target") {
+					t.Fatalf("error text %q should mention missing database target", text.Text)
+				}
+				if strings.Contains(text.Text, "test-password") {
+					t.Fatalf("error text leaked DSN credential material: %q", text.Text)
+				}
+				if calls != 0 {
+					t.Fatalf("SQL executor was invoked %d times without a database target", calls)
+				}
+			})
 		}
 	})
 }

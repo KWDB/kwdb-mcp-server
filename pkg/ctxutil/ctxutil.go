@@ -1,6 +1,42 @@
 package ctxutil
 
-import "context"
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+)
+
+// Resolved contains only the credentials and destinations approved for this call.
+// Never log the struct or persist it with an MCP session.
+type Resolved struct {
+	DSN, AdminURL, AdminUser, AdminPassword string
+	AdminCA                                 *x509.CertPool
+	Request                                 bool
+}
+
+type targetKey struct{}
+
+// RequireDatabase applies the same rule to every database-backed MCP method.
+func RequireDatabase(ctx context.Context) error {
+	if t := Target(ctx); t == nil || t.DSN == "" {
+		return errors.New("missing database target: an approved database target is required for this request")
+	}
+	return nil
+}
+
+// WithTarget binds an immutable, policy-approved target to this request only.
+func WithTarget(ctx context.Context, t *Resolved) context.Context {
+	return context.WithValue(ctx, targetKey{}, t)
+}
+
+// Target returns nil for calls outside a configured transport.
+func Target(ctx context.Context) *Resolved {
+	if ctx == nil {
+		return nil
+	}
+	t, _ := ctx.Value(targetKey{}).(*Resolved)
+	return t
+}
 
 // ctxKey 用于在 context 中存储额外的 HTTP 相关信息，避免与其他包的 key 冲突。
 type ctxKey string

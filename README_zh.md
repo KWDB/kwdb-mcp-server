@@ -24,7 +24,7 @@ KWDB MCP Server 的核心流程包括以下几个部分：
 - **读取操作**：支持 `SELECT`、`SHOW`、`EXPLAIN` 和其他只读查询。
 - **写入操作**：支持 `INSERT`、`UPDATE`、`DELETE` DML 操作和 `CREATE`、`DROP`、`ALTER` DDL 操作。
 - **数据库信息**：获取数据库信息，包括数据库中所有的表及其架构。
-- **巡检工具**：`query-metrics`(基于 admin `/restapi/ts/query` 端点查询 32 项固定运行时指标)与 `query-slow-sql`(SELECT 集群系统表 `kwdb_internal.node_statement_statistics` 查询 Top-N 慢 SQL 语句),两者均从已有 DB URL 派生凭据,支持 TLS 与 insecure 两种 KaiwuDB 部署。
+- **巡检工具**：`query-metrics`（通过 admin `/restapi/ts/query` 端点查询 32 项固定运行时指标）与 `query-slow-sql`（通过 SELECT 集群系统表 `kwdb_internal.node_statement_statistics` 查询 Top-N 慢 SQL；仅走 SQL，不调用 admin 端点）。固定模式与请求模式使用不同的目标与凭据规则，参见[安全性](#安全性)与 [Admin 端点凭据与信任](#admin-端点凭据与信任)。
 - **语法指南**：根据提示，访问 KWDB 支持的综合 SQL 语法指南。
 - **标准化 API 响应**：提供一致的错误处理机制。
     - **工具(Tools)错误**：错误信息包装在结果对象中，使用 `isError` 标志。
@@ -62,30 +62,44 @@ KWDB MCP Server 的核心流程包括以下几个部分：
 
 ### 安全性
 
-KWDB MCP Server 实现以下安全性能。
+#### 认证（`--auth-token-file`）
 
-- 提供单独的读取和写入操作工具。
-- 验证查询结果，确保与预期的操作类型匹配。
-- 输出未授权操作的错误消息。
+- HTTP 与 SSE 的每个请求都必须携带 Bearer Token：`/mcp`、`/sse` 和 `/message` 都要求且只接受一个 `Authorization: Bearer <token>` 请求头。stdio 不使用 HTTP Token。缺少或无效 Token 返回 HTTP `401` 和 `WWW-Authenticate: Bearer`。
+- 启动 HTTP/SSE 监听时使用 `--auth-token-file <路径>`；仅在未指定该参数时读取环境变量 `KWDB_MCP_AUTH_TOKEN_FILE`。显式指定的 `--auth-token-file` 必须指向可读的有效文件；显式空值或无效文件会被拒绝，不会回退到环境变量，也不会启动匿名服务。
+- Token 文件必须是普通文件，内容为不少于 43 个可打印字符的单行字符串——即 32 个随机字节的 base64 编码（例如 `head -c 32 /dev/urandom | base64 > /run/secrets/mcp.token`）。末尾换行会被忽略。文件权限只允许 `0400`、`0600`、`0440` 或 `0640`；其他权限拒绝启动。不要在日志或响应中输出 Token，也不要把它放进 URL、工具参数或模型提示词。
+- 一个 Token 代表一个服务身份，不是终端用户身份。每个信任边界应使用独立 Token 和隔离实例；互不信任的租户不得共享实例或 Token。轮换时先写入新 Token 文件，再受控重启监听；旧会话随旧监听一起关闭。
+- 仍可前置已认证的反向代理或 API 网关：由网关认证终端用户、删除不可信身份头、注入仅供后端使用的 Token；跨主机时网关到服务端同样使用 HTTPS。不能只凭回环地址、`Host`、`Origin`、转发头或会话 ID 放行。
 
-> **无内置认证。** 本服务端不实现登录、API Key 或 Token 校验。认证与授权由前置的已认证反向代理或 API 网关负责。请勿将 `/mcp` 端点直接暴露给不可信客户端：应在网关处终止 TLS、执行认证，并限制访问服务端端口的网络来源。
+#### 监听 TLS、Host 与 Origin
 
-#### 目标主机白名单（`--allowed-db-hosts`）
+- `--host` 默认 `127.0.0.1`。只有可证明为回环的监听地址（`127.0.0.0/8` 或 `::1`）可以使用明文 HTTP。任何非回环监听——包括 `0.0.0.0`、`::`、主机名或通配接口——必须同时配置 `--tls-cert`、`--tls-key` 和非空 `--allowed-hosts`，否则拒绝启动。TLS 参数对 HTTP 和独立 SSE 均生效，必须成对提供，且不会自动降级到 HTTP。
+- `--allowed-hosts`：逗号分隔的精确 `Host` 或 `host:port` 条目（不支持通配符、URL scheme 或路径）。配置后只接受匹配的 `Host`。未配置时，回环监听只接受 `localhost` 和回环 IP 字面量；非回环监听无法启动。通过公网名称或反向代理访问时，列出客户端 `Host` 请求头实际发送的确切主机名（必要时含端口）。被拒绝的 `Host` 返回 HTTP `403`。
+- `--allowed-origins`：逗号分隔的精确浏览器 Origin，格式为 `scheme://host[:port]`。携带 `Origin` 的请求必须精确匹配；列表为空时拒绝所有携带 `Origin` 的请求。批准的 Origin 会原样回显并设置 `Vary: Origin`，不会返回 `*`。CORS 预检只校验批准的 Origin、方法和允许的请求头，不执行 MCP，也不能绕过认证。没有 `Origin` 的实际请求仍必须认证。
 
-- 该参数接受逗号分隔的精确主机名或 `host:port` 条目，例如 `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`。主机名比较不区分大小写。仅写主机名表示允许该主机的所有端口；写 `host:port` 表示只允许该端口。IPv6 带端口时必须使用方括号（`[::1]:26257`）；不带端口的裸 IPv6 字面量按“仅主机”条目处理。
-- 白名单对所有客户端提供的目标生效：`read-query`、`write-query`、`query-metrics`、`query-slow-sql` 的 `X-Database-URI`，读取数据库 URI 的 HTTP 资源（`kwdb://product_info`、`kwdb://db_info/...`），以及 `X-Admin-Base-URL`。当未设置 `X-Admin-Base-URL` 和 `--admin-base-url`、admin URL 由客户端提供的 DSN 派生时，派生出的 admin 主机（端口 `8080`）同样会接受校验。启用白名单时，客户端 DSN 必须显式包含端口且 IPv6 主机必须加方括号（省略端口或使用未加方括号的 IPv6 DSN 会被拒绝，因为 lib/pq 会应用自己的默认值或 `PGPORT`，或以不同方式解析主机和端口），并拒绝 `host`/`port`/`hostaddr` 查询参数覆盖目标。admin URL 未显式指定端口时按协议默认端口（`http` 为 `80`，`https` 为 `443`）校验。
-- 被拒绝或格式错误的客户端目标会在任何数据库或 admin 网络调用之前返回错误。错误消息只包含目标主机和端口，不会回显 DSN 凭据、userinfo 或原始连接串。
-- **运维方提供的默认配置始终受信任。** 启动连接串、单库回退 DSN（`DefaultDatabaseURI`）和 `--admin-base-url` 不参与白名单校验；白名单只限制客户端提供、或由客户端 DSN 派生的目标。
-- `--allowed-db-hosts` 为空时保持原有的“全部允许”行为，并在启动日志中输出警告。多租户或经网关对外暴露的部署应显式配置该参数。
-- 白名单按请求中的字面主机名匹配，不做 DNS 解析，也不限制已允许主机名可解析到的 IP 地址。若允许的主机名解析到内网地址，仍会被放行；因此强租户隔离应结合网络出口控制和网关策略。白名单属于纵深防御措施，不能替代认证。
+#### 目标模式与授权（`--target-mode`、`--target-authorization`）
+
+- `--target-mode=fixed`（默认）需要且只需要一个启动数据库 URI：使用 `--dsn-file <路径>`（推荐；普通、受限文件，内容为一行 PostgreSQL URI），或将该 URI 作为唯一的位置参数。两者互斥。`read-query`、`write-query`、读取数据库的资源/提示词以及 `query-slow-sql` 使用固定 SQL 目标，`query-metrics` 使用固定 admin 目标。**固定模式不要发送 `X-Database-URI` 或 `X-Admin-Base-URL`**：即使发送空值也会被拒绝。
+- `--target-mode=request` 不接受启动 DSN、默认 admin 地址、启动 admin 凭据或复用标志，且只能用于 HTTP/SSE（不能用于 stdio）。服务发现只需要认证后的协议头；SQL 工具和需要读库的资源/提示词每次请求都必须携带 `X-Database-URI`；`query-metrics` 使用本次请求的 `X-Database-URI`，可同时携带 `X-Admin-Base-URL`；`query-slow-sql` 只使用 SQL 目标，不调用 admin。两个目标头必须由可信调用程序配置在 HTTP 请求中，不能放进工具参数、模型提示词或 URL。缺失、空值、重复、冲突或非法的目标头一律失败关闭，不回退到启动值或上一次请求的值；目标也不会跨请求或跨 MCP 会话记忆。
+- 请求模式授权：`--target-authorization=allowlist` 为默认值，要求非空 `--allowed-db-hosts`，缺少名单拒绝启动。`--target-authorization=delegated` 必须显式选择，仅用于自行完成数据源审批的专用可信后台；它可以在零数据源时启动并省略 `--allowed-db-hosts`。委托授权不是终端用户认证，也不会放宽 TLS、目标配对或网络出口约束；不要把该 Token 发给用户、浏览器、模型或通用连接器。`request` 与 stdio、启动 DSN、默认 admin 地址、默认 admin 凭据或凭据复用任一同时出现都会被拒绝；固定模式显式指定动态授权策略或 `--target-policy-file` 也会被拒绝。
+- `--allowed-db-hosts`：逗号分隔的精确 SQL/admin 主机或 `host:port` 条目（例如 `db.example.com:26257,ops.example.com:8443,[::1]:26257`）。请求模式下客户端选择的每个 SQL 与 admin 目标都必须匹配；建议写明端口，IPv6 带端口时必须加方括号。在 `delegated` 模式下它是可选的，若配置只能进一步收窄策略。请求模式下空列表不再表示允许所有主机，`allowlist` 缺少它不能启动。匹配按字面进行，不解析 DNS，也不限制被允许主机名可解析到的 IP 地址；请结合网络出口控制。
+- `--target-policy-file`（可选，仅请求模式）：JSON 数组规则。每条规则必填 `sql`（精确 `host:port`）和 `adminOrigins`（精确 admin origin 数组；空数组表示仅 SQL），可选 `sqlCAFile`、`adminCAFile`、`allowInsecureSQL`、`allowPlainAdmin`，以及 P0 的 SQL 客户端证书字段 `sqlCertFile`、`sqlKeyFile`、`sqlUser`（三者必须同时提供）。凭据字段、通配符、重复 `sql` 键、未知字段和非法取值都会被拒绝。配置策略文件后，只接受列出的 SQL 目标及配对 admin origin（若同时设置 `--allowed-db-hosts`，只会进一步收窄）；不能仅因两个主机各自在白名单中就允许跨主机复用凭据。未配置策略文件时，请求模式只允许同一规范化主机的 SQL 与 HTTPS admin（各自获批端口可不同）；跨主机、明文 admin、私有信任根或 SQL 客户端证书必须有明确策略规则。`allowInsecureSQL=true` 只对对应规则允许 `sslmode=disable`，不会允许 `require` 或 `verify-ca`；`allowPlainAdmin=true` 只允许规则中显式列出的 HTTP admin origin。包含 SQL 客户端证书字段的策略必须只有一条规则，绑定一个 SQL 端点/用户，且不能同时设置 `allowInsecureSQL`。
+- 请求模式 SQL TLS：省略 `sslmode` 时由服务端要求 `verify-full`；显式 `verify-full` 允许；`require` 与 `verify-ca` 被拒绝；`disable` 仅在对应目标设置 `allowInsecureSQL=true` 时允许。固定模式保留驱动的 `disable`、`require`、`verify-ca`、`verify-full`，推荐 `verify-full`；`allow`、`prefer` 不是支持的取值。不会自动降低 TLS 校验等级。
+
+#### Admin 端点凭据与信任
+
+- `query-metrics` 通过 admin `/restapi/ts/query` 端点查询运行时指标；`query-slow-sql` 只是对 `kwdb_internal.node_statement_statistics` 的 SQL SELECT，不使用 admin 端点或 admin 凭据。
+- 固定模式下，`--admin-base-url` 可显式设置最终 admin origin；省略时从固定 SQL 主机推导为 HTTPS 端口 `8080`。明文 HTTP admin 必须通过 `--admin-base-url` 显式指定，且不得配置 admin 凭据。`--admin-ca-file` 是只用于 admin HTTPS 的 PEM 信任包，默认使用系统信任库。不会自动跟随 3xx 重定向，请直接配置最终地址。
+- 固定模式 HTTPS admin 需要以下二者之一：`--admin-credentials-file`（独立巡检凭据）或显式 `--admin-use-db-credentials`（仅将固定 SQL 凭据复用于绑定的 HTTPS admin origin）。两者互斥。两者都不配置时服务仍可启动，但 `query-metrics` 返回缺少凭据的错误，不会发送匿名或回退的 HTTPS 请求；SQL 工具和 `query-slow-sql` 不受影响。明文 HTTP admin 与凭据/复用配置同时出现时启动失败。
+- Admin 凭据文件为 UTF-8 JSON 对象，必须且只能包含 `username` 和 `password` 两个非空字符串字段；重复键、未知键、错误类型、空值及尾部多余内容都会被拒绝。请限制为只有服务端进程可读。
+- 请求模式下，`query-metrics` 只使用当前请求 `X-Database-URI` 中的凭据（当 admin 为 HTTPS），并可携带 `X-Admin-Base-URL`；绝不读取固定 admin 设置、启动凭据或其他请求的目标。若本次 admin 需要 Basic 凭据但请求 DSN 中没有，只有指标调用失败，没有回退。
 
 #### 工具调用限流（`--rate-limit-rps`、`--rate-limit-burst`）
 
 - 仅对 `tools/call` 请求限流；服务发现、资源、提示词及其他 MCP 方法不受这两个参数影响。被拒绝的调用返回 JSON-RPC 错误，且不会执行工具处理器。
-- 默认值为 `--rate-limit-rps 20`（每个 key 的持续请求速率，单位：请求/秒）和 `--rate-limit-burst 40`（令牌桶容量）。`--rate-limit-rps 0` 表示关闭限流。RPS 必须为有限非负数；RPS 大于 0 时 burst 必须至少为 1。启动时会校验非法取值并报错退出。
+- 默认值为 `--rate-limit-rps 20`（每个 key 的持续请求速率，单位：请求/秒）和 `--rate-limit-burst 40`（令牌桶容量）。`--rate-limit-rps 0` 关闭工具调用限流（认证与资源上限仍生效）。RPS 必须为有限非负数；RPS 大于 0 时 burst 必须至少为 1。非法取值在启动时被拒绝。
 - 限流按 key 分别计数。Streamable HTTP 模式使用连接的直接对端 IP（`RemoteAddr`）作为 key，**不信任** `X-Forwarded-For` 和 `X-Real-IP`。stdio、SSE 或无法获取客户端 IP 的请求共用一个桶。
-- **反向代理注意事项：** 部署在网关或反向代理之后时，直接对端通常是代理本身，因此所有客户端会共享代理 IP 对应的桶。建议在网关侧按已认证身份对每个客户端限流，或按需关闭/调高本服务端限流。不要在本服务端内解析可信代理转发头来还原客户端 IP，否则限流 key 可被伪造。
-- 被限流的调用返回 JSON-RPC 错误码 **`4290`**，消息为 `rate limit exceeded: too many tool calls`。该应用自定义错误码位于 JSON-RPC 保留范围（`-32768` 至 `-32000`）和 MCP 保留服务端错误范围（`-32020` 至 `-32099`）之外。mcp-go 默认的 `-32029` 位于保留范围内，本服务端显式覆盖 `OnDeny` 以避免输出该错误码。
+- **反向代理注意事项：** 部署在网关或反向代理之后时，直接对端通常是代理本身，因此所有客户端会共享代理 IP 对应的桶。建议在网关侧按已认证身份对每个客户端限流，或按需调整本服务端限流。不要在本服务端内解析可信代理转发头来还原客户端 IP，否则限流 key 可被伪造。
+- 被限流的调用返回 JSON-RPC 错误码 **`4290`**，消息为 `rate limit exceeded: too many tool calls`。该应用自定义错误码位于 JSON-RPC 保留范围（`-32768` 至 `-32000`）和 MCP 保留服务端错误范围（`-32020` 至 `-32099`）之外。mcp-go 默认的 `-32029` 位于保留范围内，本服务端显式覆盖 `OnDeny` 以避免输出该错误码。收到 `4290` 后不要自动重试写工具调用。
 
 ![](./docs/asset/mcp-server-security.png)
 
@@ -105,7 +119,7 @@ MCP Tools 指 KWDB MCP Server 暴露的可执行功能，供 LLM 调用以与外
 
 #### 读查询（read-query）
 
-KWDB MCP Server 支持执行 `SELECT`、`SHOW`、`EXPLAIN` 和其他只读查询，从数据库中读取数据。用户只需要提供一个 SQL 查询语句作为输入，`read_query` 函数就会返回查询结果，结果以对象数组的形式呈现。此外，KWDB MCP Server 也支持为没有 `LIMIT` 子句的 `SELECT` 查询自动添加 `LIMIT 20`，避免生成大型结果集。
+`read-query` 支持 `SELECT`、`SHOW`、`EXPLAIN` 等查询，以对象数组返回结果。对于没有指定行数限制的简单 `SELECT`，服务端会补充 `LIMIT 20`。**工具名称和 SQL 分类不能强制数据库只读。** 本版本还会注册 `write-query`。问数和报表实例应使用专用的最小权限数据库账号，不应持有写入凭据。
 
 示例：
 
@@ -141,9 +155,14 @@ DROP TABLE products;
 
 #### 指标查询（query-metrics）
 
-KWDB MCP Server 支持通过数据库 admin 端点的 `/ts/query` API 查询历史运行时指标。该工具支持固定 32 项巡检指标(QPS、CPU、内存、延迟、存储、集群、网络),定义见 `docs/design-tls-inspection-tools.md`。每次调用需提供 `metric_names`、`start_ms`、`end_ms` 与 `sample_ms`。Basic Auth 凭据从连接串的 `user:password` 派生。
+KWDB MCP Server 支持通过数据库 admin 端点的 `/restapi/ts/query` API 查询历史运行时指标。该工具支持固定 32 项巡检指标（QPS、CPU、内存、延迟、存储、集群、网络）。每次调用需提供 `metric_names`、`start_ms`、`end_ms` 与 `sample_ms`。
 
-32 项指标目录覆盖以下类别(全部 `derivative: "none"`):
+Admin 目标及凭据随目标模式而不同：
+
+- `fixed` 模式：admin origin 来自 `--admin-base-url`，省略时从固定 SQL 主机推导为 HTTPS 端口 `8080`。固定模式 HTTPS admin 需要 `--admin-credentials-file` 或 `--admin-use-db-credentials` 之一；两者都不配置时，调用返回缺少凭据的错误，不会发送 HTTPS admin 请求。`--admin-ca-file` 提供可选 PEM 信任包，HTTPS 证书始终校验。
+- `request` 模式：`query-metrics` 只使用当前请求 `X-Database-URI` 的凭据；`X-Admin-Base-URL` 为可选项。不会读取固定 admin 设置、启动凭据或其他请求的目标。HTTPS admin 目标需要 Basic 凭据；明文 HTTP admin 只有在策略明确允许时才能使用。
+
+32 项指标目录覆盖以下类别（全部 `derivative: "none"`）：
 
 | 类别 | 示例 |
 |------|------|
@@ -165,15 +184,17 @@ KWDB MCP Server 支持通过数据库 admin 端点的 `/ts/query` API 查询历�
 }
 ```
 
-成功响应(上游 `/ts/query` 成功时 `code: 0`):
+该工具依赖企业版 KaiwuDB 的 `/restapi/ts/query` 接口，暂不支持仅提供 `/ts/query` 的开源 KWDB。成功响应示例（仅展示一个序列的一个采样点）：
 
 ```json
 {
   "status": "success",
   "type": "metrics_inspection",
   "data": {
-    "code": 0,
-    "desc": ""
+    "results": [{
+      "query": {"name": "cr.node.sys.cpu.user.percent"},
+      "datapoints": [{"timestamp_nanos": 1775035140000000000, "value": 0.12}]
+    }]
   },
   "error": null
 }
@@ -181,9 +202,9 @@ KWDB MCP Server 支持通过数据库 admin 端点的 `/ts/query` API 查询历�
 
 #### 慢 SQL 查询（query-slow-sql）
 
-KWDB MCP Server 通过 SELECT 集群系统表 `kwdb_internal.node_statement_statistics` 查询慢 SQL 语句。该工具接受可选参数 `limit`(默认 10)、`min_latency_ms`(默认 0)、`sort_by`(默认 `service_lat`,可选 `run_lat`/`plan_lat`/`count`)。结果包含查询文本、四个延迟字段(毫秒)、执行次数。
+KWDB MCP Server 通过 SELECT 集群系统表 `kwdb_internal.node_statement_statistics` 查询慢 SQL 语句。该工具接受可选参数 `limit`（默认 10）、`min_latency_ms`（默认 0）、`sort_by`（默认 `service_lat`，可选 `run_lat`/`plan_lat`/`count`）。结果包含查询文本、四个延迟字段（毫秒）和执行次数。
 
-过滤始终基于 `service_latency_ms`,与 `sort_by` 选择无关。默认调用返回按平均服务延迟排序的前 10 条语句。
+过滤始终基于 `service_latency_ms`，与 `sort_by` 选择无关。默认调用返回按平均服务延迟排序的前 10 条语句。
 
 示例：
 
@@ -195,7 +216,7 @@ KWDB MCP Server 通过 SELECT 集群系统表 `kwdb_internal.node_statement_stat
 }
 ```
 
-成功响应(节选):
+成功响应（节选）:
 
 ```json
 {
@@ -215,7 +236,7 @@ KWDB MCP Server 通过 SELECT 集群系统表 `kwdb_internal.node_statement_stat
 }
 ```
 
-`query-metrics` 与 `query-slow-sql` 复用同一份 `X-Database-URI`(或默认连接池),Basic Auth 与 admin 端点 URL 都从该连接串自动派生;TLS 端点跳过证书验证以兼容 KaiwuDB 自签名证书。
+`query-slow-sql` 只走 SQL：`fixed` 模式使用固定 SQL 目标，`request` 模式使用当前请求的 `X-Database-URI`。它不调用 admin 端点，也不需要 `X-Admin-Base-URL`、`--admin-base-url` 或 admin 凭据。
 
 ### MCP Prompts
 
@@ -336,127 +357,127 @@ kwdb-mcp-server/
 
 ### 启动 KWDB MCP Server
 
-KWDB MCP Server 支持以下三种传输机制：
+KWDB MCP Server 支持三种传输方式：
 
-- **标准输入/输出模式（stdio）**：使用标准输入/输出进行通信，适用于本地进程。默认情况下，KWDB MCP Server 采用标准输入/输出模式。
-- **SSE（Server-Sent Events，服务器发送事件）模式（sse）**：使用 HTTP SSE 协议进行服务器到客户端的消息推送。
-- **HTTP（streamable-http）模式（http）**：推荐模式，基于 MCP 官方 streamable-http 协议，支持标准 HTTP 通信。
+- **stdio（默认）**：通过标准输入/输出与本地进程通信。
+- **Streamable HTTP（`-t http`，推荐）**：端点为 `/mcp`。
+- **SSE（`-t sse`，即将弃用）**：独立 SSE 的流端点为 `/sse`，消息端点为 `/message`；新客户端应使用 HTTP `/mcp`。
 
-**运行模式说明**
+HTTP 和 SSE 是网络传输，始终要求 Bearer Token 与目标模式；stdio 只能使用固定模式，且不需要 HTTP Token。Token 文件、TLS/Host/Origin、目标头、admin 凭据和限流规则详见[安全性](#安全性)。
 
-- **单库兼容模式**：启动时传入可选的 PostgreSQL 连接串（作为第一个参数或通过 Makefile 的 `CONNECTION_STRING`）。服务会初始化默认连接池；调用 `read-query` / `write-query` 时**可以不带** `X-Database-URI` 请求头，将使用该默认池。
-- **无状态多租户模式**：启动时**不传**连接串（例如 `./bin/kwdb-mcp-server` 或 `./bin/kwdb-mcp-server -t http -p 8080`）。服务不会预先连接任何数据库。每次调用 `read-query` / `write-query` **必须**在请求中携带请求头 **`X-Database-URI`**（值为完整的 PostgreSQL 连接串），否则工具会返回错误：`missing X-Database-URI header`。
-- **Admin 端点自动派生**：巡检工具(`query-metrics`、`query-slow-sql`)的 admin 端点 URL 由连接串的 host 派生(默认端口 8080),Basic Auth 凭据同样从该连接串派生,无需额外配置;admin 端点是否走 `http`/`https` 由连接串的 `sslmode` 与证书路径决定。如需覆盖派生 URL,在请求中携带 `X-Admin-Base-URL` 请求头。
+**目标模式**
+
+- **固定模式（`--target-mode=fixed`，默认）**：使用 `--dsn-file /path/to/kwdb.dsn`（推荐）或唯一的位置参数提供一份固定的 PostgreSQL URI，两者互斥。`read-query`、`write-query`、读取数据库的资源/提示词以及 `query-slow-sql` 使用固定 SQL 目标；`query-metrics` 使用固定 admin 目标。客户端不得发送 `X-Database-URI` 或 `X-Admin-Base-URL`。
+- **请求模式（`--target-mode=request`）**：不接受启动 DSN 或默认 admin 配置。客户端每次请求都必须发送 `X-Database-URI`（指标工具还可发送 `X-Admin-Base-URL`）；服务发现只需要认证后的协议头。`--target-authorization=allowlist`（默认）要求非空 `--allowed-db-hosts`；`--target-authorization=delegated` 仅适用于自行审批目标的专用可信后台，可省略名单。请求模式不能用于 stdio。
+- 固定模式 HTTPS admin 的指标查询需提供 `--admin-credentials-file` 或 `--admin-use-db-credentials`；详见 [Admin 端点凭据与信任](#admin-端点凭据与信任)。
 
 #### 标准输入/输出模式
 
-- 使用 PostgreSQL 连接字符串运行 KWDB MCP Server（单库模式）：
+- 使用固定 DSN 文件运行（推荐）：
 
     ```shell
-    ./bin/kwdb-mcp-server "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable"
+    ./bin/kwdb-mcp-server -t stdio --dsn-file /run/secrets/kwdb.dsn
     ```
 
-- 或以无连接串方式启动(无状态多租户模式),此时每次 `read-query` / `write-query` 调用需在请求中携带 `X-Database-URI` 请求头。巡检工具(`query-metrics`、`query-slow-sql`)会自动从同一连接串派生 admin 端点 URL 与 Basic Auth;如需覆盖,携带 `X-Admin-Base-URL` 请求头。
+- 仍兼容位置参数 DSN，但不建议把秘密放在命令行：
 
     ```shell
-    ./bin/kwdb-mcp-server
+    ./bin/kwdb-mcp-server -t stdio "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=verify-full"
     ```
 
-- 使用 Makefile 运行 KWDB MCP Server：
+- 使用 Makefile：`DSN_FILE=/run/secrets/kwdb.dsn make run`
 
-    ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" make run
-    ```
+`stdio` 默认为 `fixed` 目标模式，不允许 `--target-mode=request`，不需要 HTTP Token，也不接受仅用于网络的选项（`--auth-token-file`、TLS、Host/Origin 参数）。
+
 参数说明：
-- `username`：连接 KWDB 数据库的用户名。
-- `password`：身份验证时使用的密码。
-- `hostname`：KWDB 数据库的 IP 地址。
-- `port`：KWDB 数据库的连接端口。
-- `database_name`：需要访问的 KWDB 数据库名称。
-- `sslmode`：SSL 模式。支持的取值包括 `disable`、`allow`、`prefer`、`require`、`verify-ca` 和 `verify-full`。有关 SSL 模式相关的详细信息，参见 [SSL 模式参数]
-(https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0)。
+
+- `-t` 或 `--transport`：传输类型，支持 `stdio`、`sse`、`http`，默认 `stdio`。
+- `--dsn-file`：固定的 PostgreSQL URI 文件（一行，普通受限文件）；与位置参数 DSN 互斥。
+- `--target-mode`：`fixed`（默认）或 `request`（仅 HTTP/SSE）。
+- `--allowed-origins`、`--allowed-hosts`、`--auth-token-file`、`--tls-cert`、`--tls-key`：仅 HTTP/SSE；详见[安全性](#安全性)。
+- `username`、`password`、`hostname`、`port`、`database_name`：PostgreSQL URI 的组成部分。
+- `sslmode`：固定模式支持 `disable`、`require`、`verify-ca`、`verify-full`，推荐 `verify-full`；`allow`、`prefer` 不是支持的取值。请求模式省略 `sslmode` 时使用 `verify-full`，显式 `verify-full` 允许；`disable` 需该目标在 `--target-policy-file` 中设置 `allowInsecureSQL=true`，`require` 与 `verify-ca` 被拒绝。
 
 #### HTTP 模式（推荐）
 
-- 使用 HTTP 模式运行 KWDB MCP Server（监听 8080 端口）：
+- 回环地址上的固定模式（只有回环允许明文 HTTP，且仍必须提供 Bearer Token）：
 
     ```shell
-    ./bin/kwdb-mcp-server -t http -p 8080 "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable"
+    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
     ```
 
-- 使用 Makefile 运行 HTTP 模式：
+    MCP 端点为 `http://127.0.0.1:8080/mcp`。客户端每次请求都必须携带 `Authorization: Bearer <token>`。
+
+- 非回环地址上的固定模式（必须使用 HTTPS 且配置 `--allowed-hosts`）：
 
     ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-http
+    ./bin/kwdb-mcp-server -t http --host 0.0.0.0 -p 8443 \
+      --tls-cert /etc/kwdb-mcp/server.crt --tls-key /run/secrets/server.key \
+      --allowed-hosts mcp.example.com \
+      --auth-token-file /run/secrets/mcp.token \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn \
+      --admin-base-url https://ops.example.com:8443 --admin-ca-file /etc/kwdb-mcp/ops-ca.pem \
+      --admin-credentials-file /run/secrets/admin.json
     ```
 
-- HTTP 服务默认监听 `127.0.0.1:<port>`，MCP 端点为 `http://<host>:<port>/mcp`。如需从其他机器访问，必须显式传入 `--host 0.0.0.0`。若以无连接串方式启动（无状态多租户模式），客户端在每次 `read-query` / `write-query` 调用时需携带 `X-Database-URI` 请求头。
-- Streamable HTTP 端点会校验 `Origin` 请求头。未携带 `Origin` 的请求可以通过；携带 `Origin` 的请求必须与 `--allowed-origins` 配置的某个来源完全匹配，否则返回 HTTP 403。`--allowed-origins` 为空时，所有携带 `Origin` 的请求都会被拒绝。示例：`--allowed-origins http://localhost:3000,https://client.example.com`。
-- 巡检工具(`query-metrics`、`query-slow-sql`)的 Basic Auth 与 admin 端点 URL 从 `X-Database-URI` 连接串自动派生;如需覆盖派生 URL,携带 `X-Admin-Base-URL` 请求头。
-- 多租户或对外暴露的部署应使用 `--allowed-db-hosts` 限制客户端提供的目标主机（例如 `--allowed-db-hosts db.example.com,admin.example.com:8080,[::1]:26257`），并通过 `--rate-limit-rps` / `--rate-limit-burst` 调整工具调用限流。服务端没有内置认证，必须部署在已认证的网关之后。白名单、限流、直接对端 IP 作为 key 及反向代理注意事项详见[安全性](#安全性)。
+    MCP 端点为 `https://mcp.example.com:8443/mcp`（客户端必须信任服务端证书）。非回环监听未配置 TLS 或 `--allowed-hosts` 时拒绝启动。
 
-- **HTTPS（TLS）** 为可选：同时传入 `--tls-cert` 与 `--tls-key`（PEM 证书与私钥路径）即启用 TLS，端点为 `https://<host>:<port>/mcp`。只传其中一个会直接报错退出。TLS 由 [mcp-go](https://github.com/mark3labs/mcp-go) 的 `WithTLSCert` 提供（需 mcp-go v0.39+）。
+- 使用默认 `allowlist` 授权的请求模式（无启动 DSN；客户端每次请求发送目标头与 Token）：
 
     ```shell
-    ./bin/kwdb-mcp-server -t http -p 8443 --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem "postgresql://..."
+    ./bin/kwdb-mcp-server -t http --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode request --target-authorization allowlist \
+      --allowed-db-hosts db.example.com:26257,ops.example.com:8443
     ```
 
-参数说明：
+    跨主机配对、明文例外、私有 CA 或 SQL 客户端证书规则请使用 `--target-policy-file /etc/kwdb-mcp/targets.json`，详见[安全性](#安全性)。若是自行审批目标的专用可信后台，显式选择 `--target-authorization=delegated`；此时可省略 `--allowed-db-hosts`，或用它进一步收窄策略。
 
-- `-t` 或 `--transport`：传输类型，支持 `stdio`、`sse`、`http`。
-  - `stdio`：标准输入/输出模式
-  - `sse`：SSE 模式（即将弃用）
-  - `http`：HTTP 模式（推荐）
-- `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
-- `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`；仅在确需远程访问时使用 `0.0.0.0`。
-- `--allowed-origins`：可选，逗号分隔的精确 `Origin` 允许列表（如 `http://localhost:3000,https://client.example.com`），仅对 HTTP 模式生效；为空时拒绝所有携带 `Origin` 的请求。
-- `--allowed-db-hosts`：可选，逗号分隔的精确目标主机或 `host:port` 允许列表，用于校验客户端提供的 `X-Database-URI` / `X-Admin-Base-URL` 以及由客户端 DSN 派生的 admin URL（如 `db.example.com,admin.example.com:8080,[::1]:26257`）。仅写主机名允许该主机任意端口；IPv6 带端口时必须使用方括号。为空时允许所有主机并在启动时输出警告。运维方提供的 DSN 与 `--admin-base-url` 受信任，不参与校验。
-- `--rate-limit-rps`：每个客户端 key 的 `tools/call` 持续限流速率（请求/秒），默认 `20`；`0` 表示关闭限流。对所有传输生效；HTTP 模式按直接对端 IP 作为 key。
+- 若浏览器请求会携带 `Origin`，需要通过 `--allowed-origins` 配置精确来源，例如 `--allowed-origins https://client.example.com`。默认为空，会拒绝所有携带 `Origin` 的请求；不带 `Origin` 的请求仍必须认证。
+- 省略 `--admin-base-url` 时，admin origin 从 SQL 主机推导为 HTTPS 端口 `8080`。不同端口/主机或显式批准的明文 HTTP admin 端点请用 `--admin-base-url` 指定。`query-slow-sql` 只走 SQL，不需要 admin 配置。
+
+HTTP/SSE 参数说明：
+
+- `-t` 或 `--transport`：传输类型，支持 `stdio`、`sse`、`http`，默认 `stdio`。
+- `-p` 或 `--port`：监听端口，默认 `8080`。
+- `--host`：HTTP/SSE 监听地址，默认 `127.0.0.1`。非回环监听必须同时提供 `--tls-cert`、`--tls-key` 和非空 `--allowed-hosts`。
+- `--auth-token-file`：Bearer Token 文件路径（省略时读取 `KWDB_MCP_AUTH_TOKEN_FILE`）。HTTP/SSE 必填；内容至少 43 个可打印字符（32 字节随机数的 base64），文件权限只允许 `0400`、`0600`、`0440` 或 `0640`。
+- `--allowed-hosts`：逗号分隔的精确 `Host` 或 `host:port` 条目。非回环监听必须非空；回环监听未配置时接受 `localhost` 与回环 IP。不支持通配符。
+- `--allowed-origins`：逗号分隔的精确浏览器 Origin（`scheme://host[:port]`）；为空时拒绝所有携带 `Origin` 的请求。
+- `--tls-cert` / `--tls-key`：HTTPS 的 PEM 证书与私钥，必须成对提供；非回环 HTTP/SSE 必须配置。
+- `--target-mode`：`fixed`（默认）或 `request`。
+- `--dsn-file`：固定 PostgreSQL URI 文件（一行，普通受限文件），仅固定模式；与位置参数 DSN 互斥。
+- `--target-authorization`：仅请求模式；`allowlist`（默认）或 `delegated`。
+- `--allowed-db-hosts`：逗号分隔的精确 SQL/admin 主机或 `host:port`；请求模式 + `allowlist` 必须非空，`delegated` 下为可选收窄项。
+- `--target-policy-file`：可选的请求模式 JSON 策略文件，用于 SQL/admin 配对与 TLS 规则。
+- `--admin-base-url`、`--admin-ca-file`、`--admin-credentials-file`、`--admin-use-db-credentials`：固定模式的 admin 目标、CA 和凭据；详见 [Admin 端点凭据与信任](#admin-端点凭据与信任)。`--admin-credentials-file` 与 `--admin-use-db-credentials` 互斥。
+- `--rate-limit-rps`：每个客户端 key 的 `tools/call` 持续限流速率（请求/秒），默认 `20`；`0` 关闭工具调用限流（认证仍必须）。
 - `--rate-limit-burst`：每个客户端 key 的 `tools/call` 最大突发量，默认 `40`；`--rate-limit-rps` 大于 `0` 时必须至少为 `1`。
-- `--tls-cert` / `--tls-key`：可选。HTTP 模式下的 PEM 证书与私钥，须同时指定；仅在与 `-t http` 一起使用时生效。
-- `username`：连接 KWDB 数据库的用户名。
-- `password`：身份验证时使用的密码。
-- `hostname`：KWDB 数据库的 IP 地址。
-- `port`：KWDB 数据库的连接端口。
-- `database_name`：需要访问的 KWDB 数据库名称。
-- `sslmode`：SSL 模式。支持的取值包括 `disable`、`allow`、`prefer`、`require`、`verify-ca` 和 `verify-full`。有关 SSL 模式相关的详细信息，参见 [SSL 模式参数](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0)。
+- `--allowed-db-hosts`、`--target-policy-file` 和请求头都不是工具参数：目标只能来自可信调用程序的 HTTP 配置，不得由提示词或模型提供的值决定。
 
 #### SSE 模式（即将弃用）
 
 > **说明**
 >
-> SSE 模式将在未来版本中移除，建议尽快切换到 http 模式。
+> 独立 SSE 已弃用，新集成请使用 Streamable HTTP（`/mcp`）。它仍为旧客户端保留，但必须满足与 HTTP 相同的网络安全要求。
 
-- 使用 SSE 模式运行 KWDB MCP Server（监听 8080 端口）：
-
-    ```shell
-    ./bin/kwdb-mcp-server -t sse -p 8080 "postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable"
-    ```
-
-- 使用 Makefile 运行 SSE 模式（也可不传 `CONNECTION_STRING` 以使用无状态模式，此时客户端需在每次工具调用时发送 `X-Database-URI`）：
+- 使用 Token、Host 和固定/请求目标设置启动独立 SSE：
 
     ```shell
-    CONNECTION_STRING="postgresql://<username>:<password>@<hostname>:<port>/<database_name>?sslmode=disable" PORT=8080 make run-sse
+    ./bin/kwdb-mcp-server -t sse --host 127.0.0.1 -p 8080 \
+      --auth-token-file /run/secrets/mcp.token \
+      --allowed-hosts localhost,127.0.0.1 \
+      --target-mode fixed --dsn-file /run/secrets/kwdb.dsn
     ```
 
-- SSE 服务默认监听 `127.0.0.1:<port>`，SSE 端点为 `http://<host>:<port>/sse`；如需远程访问需显式传入 `--host 0.0.0.0`。
-
-参数说明：
-
-- `-t` 或 `--transport`：传输类型，支持 `stdio`、`sse`、`http`。
-  - `stdio`：标准输入/输出模式
-  - `sse`：SSE 模式（即将弃用）
-  - `http`：HTTP 模式（推荐）
-- `-p` 或 `--port`：KWDB MCP Server 的监听端口，默认为 `8080`。
-- `--host`：HTTP/SSE 模式的监听地址，默认为 `127.0.0.1`（SSE 模式即将弃用）。
-- `--allowed-db-hosts`：可选，逗号分隔的精确目标主机 / `host:port` 允许列表，用于校验客户端提供的 `X-Database-URI` 与 `X-Admin-Base-URL` 目标；为空时允许所有主机（启动时输出警告）。详见[安全性](#安全性)。
-- `--rate-limit-rps` / `--rate-limit-burst`：每个客户端 key 的 `tools/call` 限流，默认分别为 `20` 和 `40`；RPS 为 `0` 时关闭。SSE 没有每客户端的 HTTP key，因此所有 SSE 调用共用一个桶。详见[安全性](#安全性)。
-- `username`：连接 KWDB 数据库的用户名。
-- `password`：身份验证时使用的密码。
-- `hostname`：KWDB 数据库的 IP 地址。
-- `port`：KWDB 数据库的连接端口。
-- `database_name`：需要访问的 KWDB 数据库名称。
-- `sslmode`：SSL 模式。支持的取值包括 `disable`、`allow`、`prefer`、`require`、`verify-ca` 和 `verify-full`。有关 SSL 模式相关的详细信息，参见 [SSL 模式参数](https://www.kaiwudb.com/kaiwudb_docs/#/oss_dev/development/connect-kaiwudb/java/connect-jdbc.html#%E8%BF%9E%E6%8E%A5%E5%8F%82%E6%95%B0)。
+- SSE 流端点为 `/sse`；消息端点以相对路径 `/message` 宣告（与流端点使用相同的 scheme、host 和 port，不再使用 `BASE_URL` 设置）。客户端必须同时在 `/sse` 的 GET 和**每个** `/message` 的 POST 上发送 `Authorization: Bearer <token>`。请求模式的目标头必须放在每个 `/message` POST 上，不会从建立流的 GET 继承。
+- 非回环 SSE 监听必须像 HTTP 一样配置 `--tls-cert`、`--tls-key` 和非空 `--allowed-hosts`；非回环明文 SSE 会被拒绝。
+- SSE 已弃用，请勿用于新集成。由于独立 SSE 路径没有每客户端 HTTP key，其工具调用共用一个限流桶。
+- 参数：`-t`/`--transport`、`-p`/`--port`、`--host`、`--auth-token-file`、`--allowed-hosts`、`--allowed-origins`、`--tls-cert`、`--tls-key`、`--target-mode`、`--dsn-file`、`--target-authorization`、`--allowed-db-hosts`、`--target-policy-file`、`--admin-base-url`、`--admin-ca-file`、`--admin-credentials-file`、`--admin-use-db-credentials`、`--rate-limit-rps`、`--rate-limit-burst` 与 HTTP 模式含义相同。`username`、`password`、`hostname`、`port`、`database_name`、`sslmode` 指固定 PostgreSQL URI 的组成部分。
 
 ## 集成 LLM Agent
 

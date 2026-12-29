@@ -8,7 +8,8 @@ import (
 )
 
 func TestMultiPoolManagerInitErrorDoesNotEchoDSN(t *testing.T) {
-	mm := &MultiPoolManager{pools: make(map[string]*PoolManager)}
+	mm := NewMultiPoolManager(DefaultDynamicPoolConfig)
+	defer mm.CloseAll()
 	secret := "poolsecrettoken"
 	dsn := "postgresql://user:" + secret + "@%zz/db"
 
