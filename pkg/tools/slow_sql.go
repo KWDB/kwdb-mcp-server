@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -417,19 +416,13 @@ var slowSqlInputSchema = []byte(`{
   }
 }`)
 
-// slowSQLStatementsPath is the canonical KaiwuDB admin endpoint backing
-// the `query-slow-sql` tool. It is a package-level constant so test code
-// and the handler agree on the exact string; a typo here would silently
-// cause 404s against a real cluster.
-const slowSQLStatementsPath = "/_status/statements"
-
-// executeSlowSQLQuery is the admin-side executor for the `query-slow-sql`
-// tool. It validates and normalizes the input, runs a SELECT against
-// the cluster-side system table `kwdb_internal.node_statement_statistics`,
-// decodes the rows into a normalized `[]statement`, then runs the
-// documented filter/sort/limit pipeline. The return is `[]statement`
-// because the caller (the tool handler) wraps it directly into the MCP
-// envelope.
+// executeSlowSQLQuery is the SQL-only executor for the `query-slow-sql` tool.
+// It validates and normalizes the input, runs a SELECT against the
+// cluster-side system table `kwdb_internal.node_statement_statistics` using
+// the request-scoped target bound to ctx, decodes the rows into a normalized
+// `[]statement`, then runs the documented filter/sort/limit pipeline. The
+// return is `[]statement` because the caller (the tool handler) wraps it
+// directly into the MCP envelope.
 //
 // bugfix-2026-08-07: KaiwuDB enterprise 3.3.0 dev30 drops the
 // `/_status/statements` admin HTTP endpoint; the only supported way to
@@ -437,9 +430,9 @@ const slowSQLStatementsPath = "/_status/statements"
 // `kwdb_internal.node_statement_statistics` is the system catalog table
 // populated by every node's statement statistics collector; querying it
 // directly avoids the HTTP admin port's session-cookie / Basic Auth
-// friction. The DB URL alone (no separate admin URL) is sufficient — the
-// SQL connection already authenticates with the user/password embedded
-// in the DSN.
+// friction. The request-scoped database target alone (no separate admin URL
+// or credentials) is sufficient — the SQL connection authenticates with the
+// credentials embedded in that approved target's DSN.
 //
 // latency unit: the system table stores latencies in seconds (FLOAT8).
 // `slowSqlInput.MinLatencyMS` is in milliseconds, so the WHERE clause
@@ -449,15 +442,14 @@ const slowSQLStatementsPath = "/_status/statements"
 func executeSlowSQLQuery(
 	ctx context.Context,
 	input slowSqlInput,
-	dbURL string,
 ) ([]statement, error) {
 	if err := validateSlowSQLInput(input); err != nil {
 		return nil, err
 	}
-	normalized := applySlowSQLDefaults(input)
-	if dbURL == "" {
-		return nil, fmt.Errorf("missing X-Database-URI: required to query kwdb_internal.node_statement_statistics")
+	if err := requireDBTarget(ctx); err != nil {
+		return nil, err
 	}
+	normalized := applySlowSQLDefaults(input)
 
 	// sortBy is validated up front (slowSQLSortKeys); safe to interpolate.
 	sortCol, ok := slowSQLStatementsSortColumn[normalized.SortBy]
@@ -483,7 +475,7 @@ ORDER BY %s DESC
 LIMIT $2
 `, sortCol)
 
-	rows, err := slowSQLExecuteQueryFn(ctx, dbURL, query, minLatencySeconds, normalized.Limit)
+	rows, err := slowSQLExecuteQueryFn(ctx, query, minLatencySeconds, normalized.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("query kwdb_internal.node_statement_statistics: %w", err)
 	}
@@ -508,39 +500,11 @@ var slowSQLStatementsSortColumn = map[string]string{
 
 // slowSQLExecuteQueryFn is the seam used by executeSlowSQLQuery to issue
 // the underlying SELECT against kwdb_internal.node_statement_statistics.
-// The default implementation routes through db.GetMultiPoolManager; tests
-// override this with a canned-row stub.
-var slowSQLExecuteQueryFn = func(ctx context.Context, dbURL, query string, args ...interface{}) ([]map[string]interface{}, error) {
-	var rows []map[string]interface{}
-	err := db.GetMultiPoolManager().ExecuteWithURI(ctx, dbURL, func(sqlDB *sql.DB) error {
-		r, qerr := sqlDB.QueryContext(ctx, query, args...)
-		if qerr != nil {
-			return fmt.Errorf("query execution failed: %w", qerr)
-		}
-		defer r.Close()
-		columns, qerr := r.Columns()
-		if qerr != nil {
-			return fmt.Errorf("get columns: %w", qerr)
-		}
-		rows = make([]map[string]interface{}, 0, 16)
-		for r.Next() {
-			values := make([]interface{}, len(columns))
-			ptrs := make([]interface{}, len(columns))
-			for i := range columns {
-				ptrs[i] = &values[i]
-			}
-			if serr := r.Scan(ptrs...); serr != nil {
-				return fmt.Errorf("scan row: %w", serr)
-			}
-			row := make(map[string]interface{}, len(columns))
-			for i, col := range columns {
-				row[col] = values[i]
-			}
-			rows = append(rows, row)
-		}
-		return r.Err()
-	})
-	return rows, err
+// The default implementation routes through the target-aware db query API,
+// which resolves the database target from ctx; tests override this with a
+// canned-row stub.
+var slowSQLExecuteQueryFn = func(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	return db.ExecuteQueryWithArgsContext(ctx, query, args...)
 }
 
 // normalizeSQLStatementRow projects a row from
@@ -606,22 +570,22 @@ func floatField(row map[string]interface{}, key string) float64 {
 }
 
 // registerQuerySlowSqlTool wires the MCP `query-slow-sql` tool descriptor
-// and its handler into the provided server. The handler pulls the admin
-// URL from the X-Admin-Base-URL request header (falling back to the DB
-// URL via the standard three-level chain), runs `executeSlowSQLQuery`,
+// and its handler into the provided server. The handler uses only the
+// request-scoped database target bound to ctx, runs `executeSlowSQLQuery`,
 // and wraps the filtered statement list in the structured MCP envelope
 // that `read-query` / `query-metrics` use (status/type/data/error shape).
 func registerQuerySlowSqlTool(s *server.MCPServer, defaultDatabaseURI string) {
 	registerQuerySlowSqlToolWithAllowlist(s, defaultDatabaseURI, nil)
 }
 
-// registerQuerySlowSqlToolWithAllowlist is registerQuerySlowSqlTool with a
-// target-host allowlist enforced on the effective client-supplied
-// X-Database-URI before any database connection is attempted.
-func registerQuerySlowSqlToolWithAllowlist(s *server.MCPServer, defaultDatabaseURI string, allowlist *netguard.Allowlist) {
+// registerQuerySlowSqlToolWithAllowlist retains the historical registration
+// signature. Targets are pre-validated by the transport layer and bound to
+// the request context, so the fallback DSN and allowlist parameters are not
+// consulted.
+func registerQuerySlowSqlToolWithAllowlist(s *server.MCPServer, _ string, _ *netguard.Allowlist) {
 	tool := mcp.NewToolWithRawSchema(
 		"query-slow-sql",
-		"Query the KaiwuDB `/_status/statements` admin endpoint to retrieve the top slow SQL statements, optionally filtered by service latency and ranked by one of four latency/count keys.",
+		"Query slow SQL statistics from the KaiwuDB system table `kwdb_internal.node_statement_statistics` over SQL only (no admin HTTP call), optionally filtered by service latency and ranked by one of four latency/count keys.",
 		json.RawMessage(slowSqlInputSchema),
 	)
 	tool.Annotations = readOnlyToolAnnotations()
@@ -633,27 +597,13 @@ func registerQuerySlowSqlToolWithAllowlist(s *server.MCPServer, defaultDatabaseU
 			return mcp.NewToolResultErrorFromErr("Invalid slow SQL arguments", err), nil
 		}
 
-		headerURI := request.Header.Get("X-Database-URI")
-		_ = request.Header.Get("X-Admin-Base-URL") // no longer used; SQL-only path
-
-		// Same Claude Code stub-header workaround as metrics: when the
-		// header carries an empty-credentials DSN, fall back to the
-		// registration-time default. Without this, SQL auth fails with
-		// `pq: password authentication failed for user root`.
-		effectiveDBURI := headerURI
-		dbFromClient := false
-		if effectiveDBURI == "" || !hasUsableCredentials(effectiveDBURI) {
-			effectiveDBURI = defaultDatabaseURI
-		} else {
-			dbFromClient = true
-		}
-		if dbFromClient && effectiveDBURI != "" {
-			if err := allowlist.ValidateDatabaseURI(effectiveDBURI); err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
+		// The target is bound to the request context by the transport layer.
+		// Never read raw target headers or fall back to a default connection.
+		if err := requireDBTarget(ctx); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		statements, err := executeSlowSQLQuery(ctx, input, effectiveDBURI)
+		statements, err := executeSlowSQLQuery(ctx, input)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("Slow SQL query failed", err), nil
 		}

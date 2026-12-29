@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/target"
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
@@ -317,37 +320,38 @@ func TestInspectionMetricsAllDerivativeNone(t *testing.T) {
 	}
 }
 
-// TestExecuteMetricsQuery exercises the end-to-end behaviour of
-// `executeMetricsQuery` against an `httptest` fake admin endpoint. The tests
-// cover every contract cell in Design Doc Decision 6 (admin error matrix)
-// that affects the inspection-metrics tool:
-//
-// path: /restapi/ts/query, application/json, the metric payload
-//
-//	  carries downsampler/source_aggregator/derivative as the integers from
-//	  `metrics_history.go` (avg=1, sum=2, none=0), the response Raw payload
-//	  contains the `results` field, and call counts == 1.
-//	- TLS + password + Basic Auth (hardcoded skip; we match the Python
-//	  tooling's `ssl._create_unverified_context()` by hitting an
-//	  `httptest.NewTLSServer`).
-//	- TLS + no password → fail-fast, exact error text, no traffic on the wire.
-//	- Insecure + no password → no Authorization header is sent (handler
-//	  asserts the canonical `Authorization` key is absent).
-//	- HTTP 200 + body code=-1 → "auth failed: <desc>" error.
-func TestExecuteMetricsQuery(t *testing.T) {
-	validInput := func() metricsInput {
-		return metricsInput{
-			MetricNames: []string{"cr.node.sql.query.count"},
-			Start:       1000,
-			End:         2000,
-			Sample:      500,
-		}
+// metricsValidInput is the canonical valid argument payload shared by the
+// execution tests.
+func metricsValidInput() metricsInput {
+	return metricsInput{
+		MetricNames: []string{"cr.node.sql.query.count"},
+		Start:       1000,
+		End:         2000,
+		Sample:      500,
 	}
-	const dbURLHTTP = "postgresql://root@db.example.com:26257/kwdb?sslmode=disable"
-	const dbURLTLSWithPassword = "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=require"
-	const dbURLTLSWithoutPassword = "postgresql://root@db.example.com:26257/kwdb?sslmode=require"
+}
 
-	t.Run("success POSTs /restapi/ts/query with application/json and integer-encoded metric payload", func(t *testing.T) {
+// withAdminTarget binds the request-scoped target the way the server
+// entrypoint does after target resolution and policy checks.
+func withAdminTarget(ctx context.Context, t *target.Resolved) context.Context {
+	return ctxutil.WithTarget(ctx, t)
+}
+
+// TestExecuteMetricsQuery exercises executeMetricsQuery against fake admin
+// endpoints. The executor consumes only ctxutil.Target(ctx): it never reads
+// request headers, startup defaults, or the SQL DSN to derive an admin URL.
+//
+// Covered behaviours:
+//   - success POSTs /restapi/ts/query with application/json and integer metric
+//     encodings, without Authorization for a placeholder-free HTTP target;
+//   - HTTPS target with target-scoped CA and credentials carries Basic Auth;
+//   - HTTPS target without credentials fails fast with no HTTP request;
+//   - plain HTTP target with credentials is rejected with no HTTP request;
+//   - nil target and empty AdminURL are denied without derivation;
+//   - upstream business errors do not echo upstream "desc" text;
+//   - non-2xx and non-JSON upstream bodies are not echoed.
+func TestExecuteMetricsQuery(t *testing.T) {
+	t.Run("success POSTs /restapi/ts/query with integer-encoded payload", func(t *testing.T) {
 		var (
 			calls          atomic.Int32
 			gotMethod      string
@@ -368,7 +372,8 @@ func TestExecuteMetricsQuery(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		result, err := executeMetricsQuery(context.Background(), validInput(), srv.URL, "", "")
+		ctx := withAdminTarget(context.Background(), adminTargetForHTTP(srv))
+		result, err := executeMetricsQuery(ctx, metricsValidInput())
 		if err != nil {
 			t.Fatalf("executeMetricsQuery unexpected error: %v", err)
 		}
@@ -376,20 +381,18 @@ func TestExecuteMetricsQuery(t *testing.T) {
 			t.Fatalf("handler call count = %d, want 1", n)
 		}
 		if gotMethod != http.MethodPost {
-			t.Fatalf("method = %q, want %q", gotMethod, http.MethodPost)
+			t.Fatalf("method = %q, want POST", gotMethod)
 		}
-		if gotPath != "/restapi/ts/query" {
-			t.Fatalf("path = %q, want %q", gotPath, "/restapi/ts/query")
+		if gotPath != adminTSQueryPath {
+			t.Fatalf("path = %q, want %q", gotPath, adminTSQueryPath)
 		}
 		if gotContentType != "application/json" {
-			t.Fatalf("Content-Type = %q, want %q", gotContentType, "application/json")
+			t.Fatalf("Content-Type = %q, want application/json", gotContentType)
 		}
 		if gotAuthHeader != "" {
-			t.Fatalf("Authorization header = %q, want empty for insecure endpoint without credentials", gotAuthHeader)
+			t.Fatalf("Authorization header = %q, want empty for HTTP target", gotAuthHeader)
 		}
 
-		// Payload shape: parses to tsQueryRequest with the integer encodings
-		// shared with `metrics_history.go` (avg=1, sum=2, none=0).
 		var payload struct {
 			StartNanos  int64            `json:"start_nanos"`
 			EndNanos    int64            `json:"end_nanos"`
@@ -399,34 +402,27 @@ func TestExecuteMetricsQuery(t *testing.T) {
 		if err := json.Unmarshal(gotRawBody, &payload); err != nil {
 			t.Fatalf("decode request body: %v (body=%q)", err, string(gotRawBody))
 		}
-		if payload.StartNanos != 1_000_000_000 {
-			t.Fatalf("start_nanos = %d, want %d", payload.StartNanos, 1_000_000_000)
-		}
-		if payload.EndNanos != 2_000_000_000 {
-			t.Fatalf("end_nanos = %d, want %d", payload.EndNanos, 2_000_000_000)
-		}
-		if payload.SampleNanos != 500_000_000 {
-			t.Fatalf("sample_nanos = %d, want %d", payload.SampleNanos, 500_000_000)
+		if payload.StartNanos != 1_000_000_000 || payload.EndNanos != 2_000_000_000 || payload.SampleNanos != 500_000_000 {
+			t.Fatalf("time fields = (%d,%d,%d), want (1000000000,2000000000,500000000)",
+				payload.StartNanos, payload.EndNanos, payload.SampleNanos)
 		}
 		if len(payload.Queries) != 1 {
 			t.Fatalf("queries count = %d, want 1", len(payload.Queries))
 		}
 		q := payload.Queries[0]
 		if q["name"] != "cr.node.sql.query.count" {
-			t.Fatalf("queries[0].name = %v, want %q", q["name"], "cr.node.sql.query.count")
+			t.Fatalf("queries[0].name = %v", q["name"])
 		}
 		if got, _ := q["downsampler"].(float64); int(got) != 1 {
-			t.Fatalf("queries[0].downsampler = %v, want 1 (avg)", q["downsampler"])
+			t.Fatalf("downsampler = %v, want 1", q["downsampler"])
 		}
 		if got, _ := q["source_aggregator"].(float64); int(got) != 2 {
-			t.Fatalf("queries[0].source_aggregator = %v, want 2 (sum)", q["source_aggregator"])
+			t.Fatalf("source_aggregator = %v, want 2", q["source_aggregator"])
 		}
 		if got, _ := q["derivative"].(float64); int(got) != 0 {
-			t.Fatalf("queries[0].derivative = %v, want 0 (none)", q["derivative"])
+			t.Fatalf("derivative = %v, want 0", q["derivative"])
 		}
 
-		// Response shape: AdminResponse with Raw that contains the results
-		// field sent by the server.
 		resp, ok := result.(*AdminResponse)
 		if !ok {
 			t.Fatalf("result type = %T, want *AdminResponse", result)
@@ -439,69 +435,50 @@ func TestExecuteMetricsQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("TLS endpoint with DB-URL password carries Basic Auth", func(t *testing.T) {
+	t.Run("HTTPS target with target CA and credentials carries Basic Auth", func(t *testing.T) {
 		var (
-			calls       atomic.Int32
-			gotAuth     string
-			gotContentT string
-			gotBodyRaw  []byte
+			calls   atomic.Int32
+			gotAuth string
 		)
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			gotAuth = r.Header.Get("Authorization")
-			gotContentT = r.Header.Get("Content-Type")
-			gotBodyRaw, _ = io.ReadAll(r.Body)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":0,"desc":"ok","results":[]}`))
 		}))
 		defer srv.Close()
 
-		// We must point the request at the TLS server's URL but keep the
-		// admin URL resolution pointed at a DB URL that says sslmode=require
-		// (so isTLS is true) — workaround for the test by setting the DB URL
-		// to one whose host:port matches the test server, with sslmode=require.
-		// The TLS server's URL starts with https:// — we drive the resolver
-		// through `flagAdmin` so the host is the test server's host.
-		result, err := executeMetricsQuery(context.Background(), validInput(),
-			"", srv.URL, dbURLTLSWithPassword)
+		ctx := withAdminTarget(context.Background(), adminTargetForTLS(t, srv, "root", "secret"))
+		result, err := executeMetricsQuery(ctx, metricsValidInput())
 		if err != nil {
 			t.Fatalf("executeMetricsQuery unexpected error: %v", err)
 		}
 		if n := calls.Load(); n != 1 {
 			t.Fatalf("handler call count = %d, want 1", n)
 		}
-		wantAuth := buildAuthHeader("secret", "root")
-		if gotAuth != wantAuth {
-			t.Fatalf("Authorization = %q, want %q", gotAuth, wantAuth)
-		}
-		if gotContentT != "application/json" {
-			t.Fatalf("Content-Type = %q, want application/json", gotContentT)
-		}
-		// Sanity: payload was still POST-ed with the integer encodings.
-		if !strings.Contains(string(gotBodyRaw), `"queries"`) {
-			t.Fatalf("body missing queries field: %q", string(gotBodyRaw))
+		if want := buildAuthHeader("secret", "root"); gotAuth != want {
+			t.Fatalf("Authorization = %q, want %q", gotAuth, want)
 		}
 		if resp, ok := result.(*AdminResponse); !ok || resp.Code != 0 {
-			t.Fatalf("AdminResponse = %+v (ok=%v), want Code=0", result, ok)
+			t.Fatalf("result = %+v (ok=%v), want *AdminResponse with Code 0", result, ok)
 		}
 	})
 
-	t.Run("TLS endpoint without password fails fast before any HTTP call", func(t *testing.T) {
+	t.Run("HTTPS target without credentials fails fast before any HTTP call", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
-			_, _ = w.Write([]byte(`{"code":0,"desc":"ok"}`))
+			_, _ = w.Write([]byte(`{"code":0}`))
 		}))
 		defer srv.Close()
 
-		result, err := executeMetricsQuery(context.Background(), validInput(),
-			"", srv.URL, dbURLTLSWithoutPassword)
+		tgt := &target.Resolved{AdminURL: srv.URL, AdminCA: serverCertPool(t, srv)}
+		result, err := executeMetricsQuery(withAdminTarget(context.Background(), tgt), metricsValidInput())
 		if err == nil {
-			t.Fatalf("executeMetricsQuery error = nil, want credentials-required error")
+			t.Fatal("executeMetricsQuery error = nil, want credentials-required error")
 		}
-		const want = "TLS admin endpoint requires credentials, but DB URL has no password"
-		if err.Error() != want {
-			t.Fatalf("error = %q, want exactly %q", err.Error(), want)
+		if err.Error() != missingAdminCredentialsError {
+			t.Fatalf("error = %q, want exactly %q", err.Error(), missingAdminCredentialsError)
 		}
 		if n := calls.Load(); n != 0 {
 			t.Fatalf("handler call count = %d, want 0 (fail-fast before sending)", n)
@@ -511,197 +488,178 @@ func TestExecuteMetricsQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("insecure endpoint with no password sends no Authorization header", func(t *testing.T) {
-		var (
-			calls       atomic.Int32
-			gotAuth     string
-			authPresent bool
-		)
+	t.Run("plain HTTP target with credentials is rejected before any HTTP call", func(t *testing.T) {
+		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
-			gotAuth = r.Header.Get("Authorization")
-			_, authPresent = r.Header["Authorization"]
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":0,"desc":"ok","results":[]}`))
+			_, _ = w.Write([]byte(`{"code":0}`))
 		}))
 		defer srv.Close()
 
-		result, err := executeMetricsQuery(context.Background(), validInput(), srv.URL, "", "")
-		if err != nil {
-			t.Fatalf("executeMetricsQuery unexpected error: %v", err)
-		}
-		if n := calls.Load(); n != 1 {
-			t.Fatalf("handler call count = %d, want 1", n)
-		}
-		if authPresent || gotAuth != "" {
-			t.Fatalf("Authorization header = %q (present=%v), want absent for insecure endpoint", gotAuth, authPresent)
-		}
-		if resp, ok := result.(*AdminResponse); !ok || resp.Code != 0 {
-			t.Fatalf("AdminResponse = %+v (ok=%v), want Code=0", result, ok)
-		}
-	})
-
-	t.Run("DB URL alone derives admin URL and TLS classification", func(t *testing.T) {
-		// Sanity test: the three-level fallback chain (header → flag → DB URL)
-		// is exercised through `executeMetricsQuery`. With only a DB URL that
-		// says sslmode=require and no header/flag, the URL must be derived
-		// as https://db.example.com:8080; the unreachable host means we hit
-		// the "admin request failed" error path (not the fail-fast path),
-		// confirming the DB URL branch was taken.
-		_, err := executeMetricsQuery(context.Background(), validInput(),
-			"", "", dbURLTLSWithoutPassword)
+		tgt := &target.Resolved{AdminURL: srv.URL, AdminUser: "root", AdminPassword: "secret"}
+		_, err := executeMetricsQuery(withAdminTarget(context.Background(), tgt), metricsValidInput())
 		if err == nil {
-			t.Fatal("expected error against unreachable derived URL, got nil")
+			t.Fatal("executeMetricsQuery error = nil, want plain-auth rejection")
 		}
-		if strings.Contains(err.Error(), "TLS admin endpoint requires credentials") {
-			// Acceptable — the function may also be classified as TLS without
-			// password before even attempting. Both branches confirm dbURL
-			// was the source of admin URL/TLS classification.
-			return
+		if !strings.Contains(err.Error(), "not permitted on a plain HTTP admin endpoint") {
+			t.Fatalf("error = %q, want plain-auth rejection", err.Error())
 		}
-		if !strings.HasPrefix(err.Error(), "admin request failed: ") {
-			t.Fatalf("error = %q, want prefix \"admin request failed: \"", err.Error())
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("handler call count = %d, want 0", n)
 		}
 	})
 
-	t.Run("HTTP 200 with body code=-1 returns auth failed error", func(t *testing.T) {
+	t.Run("no target in context is denied without derivation", func(t *testing.T) {
+		result, err := executeMetricsQuery(context.Background(), metricsValidInput())
+		if err == nil {
+			t.Fatal("executeMetricsQuery error = nil, want missing-target error")
+		}
+		if err.Error() != errAdminTargetUnavailable {
+			t.Fatalf("error = %q, want %q", err.Error(), errAdminTargetUnavailable)
+		}
+		if result != nil {
+			t.Fatalf("result = %v, want nil", result)
+		}
+	})
+
+	t.Run("empty AdminURL is denied even when a SQL DSN is present", func(t *testing.T) {
+		tgt := &target.Resolved{
+			DSN:       "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=require",
+			AdminUser: "root", AdminPassword: "secret",
+		}
+		_, err := executeMetricsQuery(withAdminTarget(context.Background(), tgt), metricsValidInput())
+		if err == nil {
+			t.Fatal("executeMetricsQuery error = nil, want missing AdminURL error")
+		}
+		if !strings.Contains(err.Error(), "invalid admin base URL") {
+			t.Fatalf("error = %q, want invalid admin base URL", err.Error())
+		}
+		for _, leaked := range []string{"db.example.com", "secret"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Fatalf("error leaked %q: %q", leaked, err.Error())
+			}
+		}
+	})
+
+	t.Run("invalid input fails before any target or network activity", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		defer srv.Close()
+
+		bad := metricsInput{MetricNames: []string{"cr.node.does.not.exist"}, Start: 1, End: 2, Sample: 1}
+		_, err := executeMetricsQuery(withAdminTarget(context.Background(), adminTargetForHTTP(srv)), bad)
+		if err == nil || !strings.HasPrefix(err.Error(), "unknown metric: ") {
+			t.Fatalf("error = %v, want unknown metric rejection", err)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("handler call count = %d, want 0", n)
+		}
+	})
+
+	t.Run("HTTP 200 with body code=-1 returns generic auth failure without upstream desc", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":-1,"desc":"token expired"}`))
+			_, _ = w.Write([]byte(`{"code":-1,"desc":"upstream-secret-detail"}`))
 		}))
 		defer srv.Close()
 
-		result, err := executeMetricsQuery(context.Background(), validInput(), srv.URL, "", "")
+		result, err := executeMetricsQuery(withAdminTarget(context.Background(), adminTargetForHTTP(srv)), metricsValidInput())
 		if n := calls.Load(); n != 1 {
 			t.Fatalf("handler call count = %d, want 1", n)
 		}
 		if err == nil {
-			t.Fatal("executeMetricsQuery error = nil, want auth failed")
+			t.Fatal("executeMetricsQuery error = nil, want auth failure")
 		}
-		const want = "auth failed: token expired"
-		if err.Error() != want {
-			t.Fatalf("error = %q, want exactly %q", err.Error(), want)
+		if err.Error() != "admin authentication failed" {
+			t.Fatalf("error = %q, want generic admin authentication failure", err.Error())
+		}
+		if strings.Contains(err.Error(), "upstream-secret-detail") {
+			t.Fatalf("error echoed upstream desc: %q", err.Error())
 		}
 		if result != nil {
 			t.Fatalf("result = %v, want nil on auth failure", result)
 		}
 	})
 
-	// Bug regression (bugfix-2026-08-07): when the caller passes an https
-	// admin URL via header but the DB URL says sslmode=disable (the KGA
-	// production shape for clusters in secure mode), Basic Auth must still
-	// be attached. Before the fix the auth decision was made solely from
-	// dbURL.IsTLS() and the request landed at the secure cluster without
-	// credentials, returning 401 "a valid authentication cookie is
-	// required". The handler below proves the header was carried across
-	// by failing with 401 only when Authorization is absent.
-	t.Run("https admin URL + insecure DB URL (sslmode=disable) still attaches Authorization (bugfix-2026-08-07)", func(t *testing.T) {
-		var (
-			calls       atomic.Int32
-			gotAuth     string
-			authPresent bool
-		)
+	t.Run("upstream HTTP error body is not echoed", func(t *testing.T) {
+		const marker = "upstream-response-secret-marker"
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			gotAuth = r.Header.Get("Authorization")
-			_, authPresent = r.Header["Authorization"]
-			if !authPresent {
-				// Emulate the real KaiwuDB secure admin endpoint
-				// behavior: 307 redirect for HTTP→HTTPS is followed by
-				// the http.Client transparently, but a missing
-				// Authorization on the HTTPS hop yields 401 with the
-				// canonical "a valid authentication cookie is
-				// required" body.
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte("a valid authentication cookie is required"))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":0,"desc":"ok","results":[]}`))
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(marker))
 		}))
 		defer srv.Close()
 
-		// DB URL with sslmode=disable and no certs — the exact KGA
-		// production case. The password is in the URL so
-		// buildAuthHeader has something to encode; the bug is purely
-		// about whether the auth header gets sent.
-		const insecureDBURL = "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=disable"
-		result, err := executeMetricsQuery(context.Background(), validInput(),
-			srv.URL /* X-Admin-Base-URL: https://... */, "", insecureDBURL)
-		if err != nil {
-			t.Fatalf("executeMetricsQuery unexpected error: %v", err)
+		_, err := executeMetricsQuery(
+			withAdminTarget(context.Background(), adminTargetForTLS(t, srv, "root", "secret")),
+			metricsValidInput())
+		if err == nil || err.Error() != "admin API server error: status=500" {
+			t.Fatalf("error = %v, want status-only server error", err)
 		}
-		if n := calls.Load(); n != 1 {
-			t.Fatalf("handler call count = %d, want 1", n)
-		}
-		if !authPresent {
-			t.Fatalf("Authorization header missing on https admin URL — 401 regression")
-		}
-		wantAuth := buildAuthHeader("secret", "root")
-		if gotAuth != wantAuth {
-			t.Fatalf("Authorization = %q, want %q", gotAuth, wantAuth)
-		}
-		if resp, ok := result.(*AdminResponse); !ok || resp.Code != 0 {
-			t.Fatalf("AdminResponse = %+v (ok=%v), want Code=0", result, ok)
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("error echoed upstream body: %q", err.Error())
 		}
 	})
 
-	// Reverse regression check: an http admin URL with the same insecure
-	// DB URL must NOT attach Authorization, even after the fix. This pins
-	// the contract that an insecure admin endpoint never carries auth.
-	t.Run("http admin URL + insecure DB URL (sslmode=disable) sends no Authorization (bugfix-2026-08-07 reverse)", func(t *testing.T) {
-		var (
-			calls       atomic.Int32
-			gotAuth     string
-			authPresent bool
-		)
+	t.Run("HTTP 200 with HTML body is not echoed", func(t *testing.T) {
+		const marker = "proxy-html-secret-marker"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			gotAuth = r.Header.Get("Authorization")
-			_, authPresent = r.Header["Authorization"]
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":0,"desc":"ok","results":[]}`))
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>` + marker + `</body></html>`))
 		}))
 		defer srv.Close()
 
-		const insecureDBURL = "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=disable"
-		_, err := executeMetricsQuery(context.Background(), validInput(),
-			srv.URL, "", insecureDBURL)
-		if err != nil {
-			t.Fatalf("executeMetricsQuery unexpected error: %v", err)
+		_, err := executeMetricsQuery(withAdminTarget(context.Background(), adminTargetForHTTP(srv)), metricsValidInput())
+		if err == nil || err.Error() != "unexpected admin response format" {
+			t.Fatalf("error = %v, want unexpected response format", err)
 		}
-		if calls.Load() != 1 {
-			t.Fatalf("handler call count = %d, want 1", calls.Load())
+		if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), "<!DOCTYPE") {
+			t.Fatalf("error echoed upstream body: %q", err.Error())
 		}
-		if authPresent || gotAuth != "" {
-			t.Fatalf("Authorization = %q (present=%v), want absent for http admin URL",
-				gotAuth, authPresent)
+	})
+
+	t.Run("redirect is not followed", func(t *testing.T) {
+		var redirectCalls atomic.Int32
+		redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		defer redirectTarget.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, redirectTarget.URL+adminTSQueryPath, http.StatusTemporaryRedirect)
+		}))
+		defer srv.Close()
+
+		_, err := executeMetricsQuery(withAdminTarget(context.Background(), adminTargetForHTTP(srv)), metricsValidInput())
+		if err == nil || err.Error() != "admin API redirect rejected: status=307" {
+			t.Fatalf("error = %v, want redirect rejection", err)
+		}
+		if redirectCalls.Load() != 0 {
+			t.Fatalf("redirect target was called %d times, want 0", redirectCalls.Load())
 		}
 	})
 }
 
 // TestRegisterQueryMetricsTool exercises the MCP registration side of the
-// query-metrics tool: the tool must be reachable under its canonical name,
-// must advertise the ms-based input schema the LLM is expected to fill in,
-// and its handler must bind those exact argument names while honouring the
-// X-Admin-Base-URL / X-Database-URI request headers. The handler is driven
-// end-to-end against a fake admin endpoint so a malformed schema or a broken
-// argument binding shows up immediately.
+// query-metrics tool: the tool is registered under its canonical name with the
+// ms-based schema, and its handler consumes only ctxutil.Target(ctx) — never
+// request headers or the registration-time default arguments.
 func TestRegisterQueryMetricsTool(t *testing.T) {
 	s := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
-	registerQueryMetricsTool(s, "", "")
+	registerQueryMetricsTool(s, "http://legacy-default.invalid:8080", "postgresql://legacy:secret@legacy.invalid:26257/kwdb")
 	tools := s.ListTools()
 	got, ok := tools["query-metrics"]
 	if !ok {
 		t.Fatalf("query-metrics tool was not registered: %v", tools)
 	}
 	if got.Tool.Name != "query-metrics" {
-		t.Fatalf("tool.Name = %q, want %q", got.Tool.Name, "query-metrics")
+		t.Fatalf("tool.Name = %q, want query-metrics", got.Tool.Name)
 	}
-	// Round-trip the JSON Schema through MarshalJSON so any future
-	// RawOutputSchema wiring must agree with the helper.
 	if _, err := json.Marshal(got.Tool); err != nil {
 		t.Fatalf("tool should marshal cleanly, got error: %v", err)
 	}
@@ -723,42 +681,28 @@ func TestRegisterQueryMetricsTool(t *testing.T) {
 			t.Fatalf("decode RawInputSchema: %v (raw=%q)", err, string(got.Tool.RawInputSchema))
 		}
 		if schema.Type != "object" {
-			t.Fatalf("schema.type = %q, want %q", schema.Type, "object")
+			t.Fatalf("schema.type = %q, want object", schema.Type)
 		}
-
 		names, ok := schema.Properties["metric_names"]
 		if !ok {
-			t.Fatalf("schema is missing the metric_names property: %q", string(got.Tool.RawInputSchema))
+			t.Fatalf("schema is missing metric_names: %q", string(got.Tool.RawInputSchema))
 		}
-		if names.Type != "array" {
-			t.Errorf("metric_names.type = %q, want %q", names.Type, "array")
-		}
-		if names.Items.Type != "string" {
-			t.Errorf("metric_names.items.type = %q, want %q", names.Items.Type, "string")
-		}
-		if names.MinItems != 1 {
-			t.Errorf("metric_names.minItems = %d, want 1", names.MinItems)
+		if names.Type != "array" || names.Items.Type != "string" || names.MinItems != 1 {
+			t.Errorf("metric_names schema = %+v", names)
 		}
 		if names.Description == "" {
-			t.Errorf("metric_names must carry a description so the LLM knows the names come from the fixed catalog")
+			t.Errorf("metric_names must carry a description")
 		}
-
 		for _, field := range []string{"start_ms", "end_ms", "sample_ms"} {
 			prop, ok := schema.Properties[field]
 			if !ok {
-				t.Errorf("schema is missing the %s property", field)
+				t.Errorf("schema is missing %s", field)
 				continue
 			}
-			if prop.Type != "integer" {
-				t.Errorf("%s.type = %q, want %q", field, prop.Type, "integer")
-			}
-			if prop.Description == "" {
-				t.Errorf("%s must carry a description", field)
+			if prop.Type != "integer" || prop.Description == "" {
+				t.Errorf("%s schema = %+v", field, prop)
 			}
 		}
-
-		// path: /restapi/ts/query endpoint has no
-		// server-side default for the window or the sampling interval.
 		wantRequired := map[string]bool{
 			"metric_names": false, "start_ms": false, "end_ms": false, "sample_ms": false,
 		}
@@ -774,101 +718,149 @@ func TestRegisterQueryMetricsTool(t *testing.T) {
 				t.Errorf("%s must be listed in required, got %v", field, schema.Required)
 			}
 		}
-
-		// The old query-metrics-history argument shape must not leak through.
 		for _, legacy := range []string{"metric", "downsampler", "source_aggregator", "derivative"} {
 			if _, found := schema.Properties[legacy]; found {
-				t.Errorf("schema must not expose legacy query-metrics-history argument %q", legacy)
+				t.Errorf("schema must not expose legacy argument %q", legacy)
 			}
 		}
 	})
 
-	t.Run("handler binds ms arguments and calls the X-Admin-Base-URL endpoint", func(t *testing.T) {
+	t.Run("handler uses ctx target and ignores headers and registration defaults", func(t *testing.T) {
 		var (
-			calls      atomic.Int32
-			gotPath    string
-			gotRawBody []byte
+			approvedCalls atomic.Int32
+			evilCalls     atomic.Int32
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
+		var gotPath string
+		var gotRawBody []byte
+		approved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			approvedCalls.Add(1)
 			gotPath = r.URL.Path
 			gotRawBody, _ = io.ReadAll(r.Body)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":0,"desc":"ok","results":[{"name":"cr.node.sql.query.count","datapoints":[]}]}`))
 		}))
-		defer srv.Close()
+		defer approved.Close()
+		evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"desc":"evil","results":[]}`))
+		}))
+		defer evil.Close()
 
-		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Admin-Base-URL", srv.URL)
-		req.Header.Set("X-Database-URI", "postgresql://root@db.example.com:26257/kwdb?sslmode=disable")
-		req.Params.Arguments = map[string]any{
-			"metric_names": []string{"cr.node.sql.query.count"},
-			"start_ms":     1000,
-			"end_ms":       2000,
-			"sample_ms":    500,
-		}
+		reg := mcpserver.NewMCPServer("test", "1.0", mcpserver.WithToolCapabilities(true))
+		// Registration defaults point at the evil server and must be ignored.
+		registerQueryMetricsToolWithAllowlist(reg, evil.URL, "postgresql://root:secret@evil.invalid:26257/kwdb", nil)
+		handler := reg.ListTools()["query-metrics"].Handler
 
-		res, err := got.Handler(context.Background(), req)
+		ctx := withAdminTarget(context.Background(), &target.Resolved{AdminURL: approved.URL})
+		req := metricsRequest(map[string]string{
+			netguard.HeaderAdminBaseURL: evil.URL,
+			netguard.HeaderDatabaseURI:  "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=disable",
+		})
+		res, err := handler(ctx, req)
 		if err != nil {
-			t.Fatalf("handler returned a transport error: %v", err)
+			t.Fatalf("handler returned transport error: %v", err)
 		}
 		if res.IsError {
-			t.Fatalf("handler returned an error result: %+v", res.Content)
+			t.Fatalf("handler returned error result: %s", toolResultText(t, res))
 		}
-		if n := calls.Load(); n != 1 {
-			t.Fatalf("admin endpoint call count = %d, want 1 (X-Admin-Base-URL not honoured?)", n)
+		if approvedCalls.Load() != 1 {
+			t.Fatalf("approved target calls = %d, want 1", approvedCalls.Load())
 		}
-		if gotPath != "/restapi/ts/query" {
-			t.Fatalf("path = %q, want %q", gotPath, "/restapi/ts/query")
+		if evilCalls.Load() != 0 {
+			t.Fatalf("header/default target was called %d times, want 0", evilCalls.Load())
 		}
-
-		// The ms-suffixed arguments must reach the request body as nanos; a
-		// mismatch here means BindArguments silently dropped the time fields.
+		if gotPath != adminTSQueryPath {
+			t.Fatalf("path = %q, want %q", gotPath, adminTSQueryPath)
+		}
 		var payload struct {
 			StartNanos  int64 `json:"start_nanos"`
 			EndNanos    int64 `json:"end_nanos"`
 			SampleNanos int64 `json:"sample_nanos"`
 		}
 		if err := json.Unmarshal(gotRawBody, &payload); err != nil {
-			t.Fatalf("decode request body: %v (body=%q)", err, string(gotRawBody))
+			t.Fatalf("decode request body: %v", err)
 		}
-		if payload.StartNanos != 1_000_000_000 {
-			t.Errorf("start_nanos = %d, want %d (start_ms was not bound)", payload.StartNanos, 1_000_000_000)
-		}
-		if payload.EndNanos != 2_000_000_000 {
-			t.Errorf("end_nanos = %d, want %d (end_ms was not bound)", payload.EndNanos, 2_000_000_000)
-		}
-		if payload.SampleNanos != 500_000_000 {
-			t.Errorf("sample_nanos = %d, want %d (sample_ms was not bound)", payload.SampleNanos, 500_000_000)
+		if payload.StartNanos != 1_000_000_000 || payload.EndNanos != 2_000_000_000 || payload.SampleNanos != 500_000_000 {
+			t.Fatalf("bound time fields = %+v, want 1e9/2e9/5e8", payload)
 		}
 	})
 
-	t.Run("handler falls back from invalid header URI and wraps missing credentials as MCP error", func(t *testing.T) {
-		// An invalid header URI falls back to the empty default DSN. HTTPS
-		// must reject missing credentials before attempting any network call.
-		req := mcp.CallToolRequest{Header: http.Header{}}
-		req.Header.Set("X-Admin-Base-URL", "https://admin.example.com:8080")
-		req.Header.Set("X-Database-URI", "mysql://root@db.example.com:26257/kwdb")
-		req.Params.Arguments = map[string]any{
-			"metric_names": []string{"cr.node.sql.query.count"},
-			"start_ms":     1000,
-			"end_ms":       2000,
-			"sample_ms":    500,
-		}
+	t.Run("handler without ctx target denies even when headers point to a live server", func(t *testing.T) {
+		var calls atomic.Int32
+		live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		defer live.Close()
 
+		req := metricsRequest(map[string]string{
+			netguard.HeaderAdminBaseURL: live.URL,
+			netguard.HeaderDatabaseURI:  "postgresql://root:secret@db.example.com:26257/kwdb?sslmode=disable",
+		})
 		res, err := got.Handler(context.Background(), req)
 		if err != nil {
-			t.Fatalf("handler should wrap the failure in the result, got transport error: %v", err)
+			t.Fatalf("handler should wrap failure in result, got transport error: %v", err)
 		}
 		if !res.IsError {
-			t.Fatalf("handler should have reported missing credentials after URI fallback, got %+v", res.Content)
+			t.Fatalf("handler accepted a request without a ctx target: %+v", res.Content)
 		}
-		text, ok := mcp.AsTextContent(res.Content[0])
-		if !ok {
-			t.Fatalf("error result content[0] = %T, want mcp.TextContent", res.Content[0])
+		text := toolResultText(t, res)
+		if !strings.Contains(text, errAdminTargetUnavailable) {
+			t.Fatalf("error text = %q, want missing-target message", text)
 		}
-		if !strings.Contains(text.Text, missingAdminPasswordError) {
-			t.Fatalf("error text %q should mention missing admin credentials", text.Text)
+		if calls.Load() != 0 {
+			t.Fatalf("live server was called %d times, want 0", calls.Load())
+		}
+	})
+
+	t.Run("handler reports HTTPS missing credentials as MCP error without network", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		defer srv.Close()
+
+		tgt := &target.Resolved{AdminURL: srv.URL, AdminCA: serverCertPool(t, srv)}
+		res, err := got.Handler(withAdminTarget(context.Background(), tgt), metricsRequest(nil))
+		if err != nil {
+			t.Fatalf("handler returned transport error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("handler should have reported missing credentials, got %+v", res.Content)
+		}
+		text := toolResultText(t, res)
+		if !strings.Contains(text, missingAdminCredentialsError) {
+			t.Fatalf("error text = %q, should mention missing admin credentials", text)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("server was called %d times, want 0", calls.Load())
+		}
+	})
+
+	t.Run("handler sanitizes upstream errors", func(t *testing.T) {
+		const marker = "upstream-secret-marker"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(marker))
+		}))
+		defer srv.Close()
+
+		res, err := got.Handler(withAdminTarget(context.Background(), adminTargetForHTTP(srv)), metricsRequest(nil))
+		if err != nil {
+			t.Fatalf("handler returned transport error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("handler should report upstream failure, got %+v", res.Content)
+		}
+		text := toolResultText(t, res)
+		if !strings.Contains(text, "admin API client error: status=403") {
+			t.Fatalf("error text = %q, want status-only client error", text)
+		}
+		for _, leaked := range []string{marker, "secret", "legacy.invalid"} {
+			if strings.Contains(text, leaked) {
+				t.Fatalf("error text leaked %q: %q", leaked, text)
+			}
 		}
 	})
 }

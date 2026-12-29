@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -46,6 +47,23 @@ var TroubleshootingGuide string
 // Additional guides
 var BackupRestoreGuide string
 var DBATemplate string
+
+// Seams for the dynamic prompt lookups. Both resolve the request-scoped
+// database target from ctx; tests may substitute canned lookups.
+var (
+	promptTableColumns = db.GetTableColumnsWithContext
+	promptDatabaseInfo = db.GetDatabaseInfoByNameWithContext
+)
+
+// requirePromptDBTarget rejects dynamic prompt expansions that need database
+// data when the request has no approved database target.
+func requirePromptDBTarget(ctx context.Context) error {
+	target := ctxutil.Target(ctx)
+	if target == nil || target.DSN == "" {
+		return fmt.Errorf("missing database target: an approved database target is required for this prompt")
+	}
+	return nil
+}
 
 // init function loads all Markdown files when the package is imported
 func init() {
@@ -218,6 +236,15 @@ func registerSyntaxGuidePrompt(s *server.MCPServer) {
 		database := arguments["database"]
 		table := arguments["table"]
 
+		// Static prompts (no table and no database argument) must work without
+		// any database target. Dynamic expansions that need database data use
+		// the request-scoped target for every lookup.
+		if table != "" || database != "" {
+			if err := requirePromptDBTarget(ctx); err != nil {
+				return nil, err
+			}
+		}
+
 		// Base content
 		baseContent := fmt.Sprintf(`You are a SQL expert specializing in KWDB (KaiwuDB). Help users understand the syntax and capabilities of the database.
 
@@ -227,7 +254,7 @@ func registerSyntaxGuidePrompt(s *server.MCPServer) {
 		tableContent := ""
 		if table != "" {
 			// Get table schema information
-			if columns, err := db.GetTableColumnsWithContext(ctx, table); err == nil && len(columns) > 0 {
+			if columns, err := promptTableColumns(ctx, table); err == nil && len(columns) > 0 {
 				tableContent += fmt.Sprintf("\n\n## Table Schema for '%s'\n", table)
 				for _, col := range columns {
 					columnName, _ := col["column_name"].(string)
@@ -273,7 +300,7 @@ func registerSyntaxGuidePrompt(s *server.MCPServer) {
 		// Database information
 		dbContent := ""
 		if database != "" {
-			if dbInfo, err := db.GetDatabaseInfoByName(database); err == nil {
+			if dbInfo, err := promptDatabaseInfo(ctx, database); err == nil {
 				dbContent += fmt.Sprintf("\n\n## Database Information for '%s'\n", database)
 				dbContent += fmt.Sprintf("- **Name**: %s\n", dbInfo.Name)
 				dbContent += fmt.Sprintf("- **Version**: %s\n", dbInfo.Version)

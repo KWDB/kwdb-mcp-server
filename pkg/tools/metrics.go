@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
-	"gitee.com/kwdb/kwdb-mcp-server/pkg/db"
+	"gitee.com/kwdb/kwdb-mcp-server/pkg/ctxutil"
 	"gitee.com/kwdb/kwdb-mcp-server/pkg/netguard"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -164,94 +165,21 @@ var queryMetricsInputSchema = []byte(`{
 
 // executeMetricsQuery is the admin-side executor for the `query-metrics`
 // tool. It validates the input, builds a ts/query request body using the
-// same integer encodings as `query-metrics-history` (avg=1, sum=2, max=3,
-// min=4 for downsampler/source_aggregator; none=0, rate=1,
-// non_negative_rate=2 for derivative), POSTs it through the shared admin
-// client, and returns the parsed AdminResponse on success. The return
-// signature is `any` so the caller (the tool handler) can wrap the
-// response into the MCP envelope without exposing AdminResponse to the
-// LLM-visible contract.
+// integer encodings (avg=1, sum=2, max=3, min=4 for
+// downsampler/source_aggregator; none=0, rate=1, non_negative_rate=2 for
+// derivative), POSTs it through the admin executor, and returns the parsed
+// AdminResponse on success.
 //
-// The three-level fallback for the admin URL (headerAdmin > flagAdmin >
-// DB URL) is delegated to resolveAdminBaseURL. Auth classification is the
-// OR of the resolved admin URL's scheme (https → require credentials) and
-// the DB URL's sslmode, so an https admin URL is always treated as TLS
-// even when the DB URL is insecure — the secure-cluster-with-insecure-DB-URL
-// path that would otherwise be silently dropped (KaiwuDB secure admin
-// redirects HTTP→HTTPS and rejects unauthenticated HTTPS with 401).
-// Basic-Auth credentials still come from dbURL alone (a blank dbURL yields
-// no credentials, which triggers the fail-fast error when the combined
-// isTLS is true).
-func executeMetricsQuery(
-	ctx context.Context,
-	input metricsInput,
-	headerAdmin string,
-	flagAdmin string,
-	dbURL string,
-) (any, error) {
-	return executeMetricsQueryWithGuard(ctx, input, headerAdmin, flagAdmin, dbURL, false, nil)
-}
-
-// executeMetricsQueryWithGuard is executeMetricsQuery plus the tenant
-// target guard. dbFromClient reports whether dbURL came from a
-// client-supplied X-Database-URI header rather than an operator default.
-// When allowlist is non-nil:
-//   - a client-supplied dbURL is checked against the allowlist before any
-//     network activity;
-//   - a client-supplied admin URL (X-Admin-Base-URL, or an admin URL
-//     derived from the client DSN when no flag/header admin URL is given)
-//     is checked after resolution.
-//
-// Operator-provided defaults (--admin-base-url and the trusted startup/
-// fallback DSN) are never checked.
-func executeMetricsQueryWithGuard(
-	ctx context.Context,
-	input metricsInput,
-	headerAdmin string,
-	flagAdmin string,
-	dbURL string,
-	dbFromClient bool,
-	allowlist *netguard.Allowlist,
-) (any, error) {
+// The only accepted target is the request-scoped *target.Resolved carried in
+// ctx by ctxutil.Target. The executor never reads X-Database-URI,
+// X-Admin-Base-URL, startup defaults, or credential reuse flags directly: the
+// server entrypoint resolves and authorizes one target per request, and this
+// tool consumes nothing else. An absent target or an empty AdminURL is denied
+// without derivation and without any network activity.
+func executeMetricsQuery(ctx context.Context, input metricsInput) (any, error) {
 	if err := validateMetricsInput(input); err != nil {
 		return nil, err
 	}
-
-	if dbFromClient && dbURL != "" {
-		if err := allowlist.ValidateDatabaseURI(dbURL); err != nil {
-			return nil, err
-		}
-	}
-
-	adminBaseURL, adminURLIsTLS, err := resolveAdminBaseURL(headerAdmin, flagAdmin, dbURL)
-	if err != nil {
-		return nil, err
-	}
-
-	adminFromClient := strings.TrimSpace(headerAdmin) != ""
-	if !adminFromClient && strings.TrimSpace(flagAdmin) == "" && dbFromClient && dbURL != "" {
-		// The admin URL was derived from the client-supplied DSN.
-		adminFromClient = true
-	}
-	if adminFromClient {
-		if err := allowlist.ValidateAdminBaseURL(adminBaseURL); err != nil {
-			return nil, err
-		}
-	}
-
-	// dbURL may be empty (the caller passed an explicit header/flag admin
-	// URL and no DB URI); in that case isTLSForAdmin returns false and
-	// credentials are empty. The OR with adminURLIsTLS keeps isTLS true
-	// for an https admin URL, which then triggers the fail-fast error
-	// below for missing credentials.
-	var info db.DBURLInfo
-	if dbURL != "" {
-		info, err = db.ParseDBURL(dbURL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid X-Database-URI: %w", err)
-		}
-	}
-	isTLS := adminURLIsTLS || isTLSForAdmin(info.SSLMode, info.SSLCert, info.SSLKey, info.SSLRootCert)
 
 	reqBody, err := buildQueryMetricsRequest(input)
 	if err != nil {
@@ -262,7 +190,11 @@ func executeMetricsQueryWithGuard(
 		return nil, fmt.Errorf("marshal metrics request: %w", err)
 	}
 
-	_, rawBody, err := doAdminRequest(ctx, "POST", buildTSQueryURL(adminBaseURL), payload, info.User, info.Password, isTLS)
+	// doAdminRequest validates the target (nil target, empty AdminURL,
+	// malformed origin, missing HTTPS credentials) before any request leaves
+	// the process. It also enforces TLS verification, no redirects, no proxy,
+	// no Basic Auth over plain HTTP, response bounds, and sanitized errors.
+	_, rawBody, err := doAdminRequest(ctx, ctxutil.Target(ctx), http.MethodPost, adminTSQueryPath, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -321,30 +253,27 @@ func buildQueryMetricsRequest(input metricsInput) (tsQueryRequest, error) {
 }
 
 // registerQueryMetricsTool wires the MCP `query-metrics` tool descriptor and
-// its handler into the provided server. The handler pulls the admin URL
-// from the X-Admin-Base-URL request header (falling back to defaultAdminBaseURL
-// and finally to the DB URL via the standard three-level chain), runs
-// `executeMetricsQuery`, and wraps the AdminResponse in the structured MCP
+// its handler into the provided server. The handler runs
+// `executeMetricsQuery`, which consumes only the request-scoped target from
+// ctxutil.Target(ctx), and wraps the AdminResponse in the structured MCP
 // envelope that downstream tools use (status/type/data/error shape,
 // mirroring `read-query`).
 //
-// defaultAdminBaseURL seeds the `--admin-base-url` flag tier of the
-// fallback. Per-request X-Admin-Base-URL headers still take precedence —
-// this lets multi-tenant callers override the single-DB default at request
-// time without restarting the server.
-//
-// defaultDatabaseURI seeds the same single-DB fallback for the DSN. It is
-// used to extract credentials when the per-request X-Database-URI header is
-// omitted (e.g. Claude Code MCP clients that do not pass custom headers).
-// Admin endpoints that redirect HTTP→HTTPS require Basic Auth, and the
-// credentials come from this DSN.
+// The registration signature is kept for now so callers do not have to
+// change in the same step. The defaultAdminBaseURL and defaultDatabaseURI
+// arguments are intentionally ignored: no admin URL is derived from a DSN and
+// no startup default is trusted as a per-request target.
 func registerQueryMetricsTool(s *server.MCPServer, defaultAdminBaseURL, defaultDatabaseURI string) {
 	registerQueryMetricsToolWithAllowlist(s, defaultAdminBaseURL, defaultDatabaseURI, nil)
 }
 
-// registerQueryMetricsToolWithAllowlist is registerQueryMetricsTool with a
-// target-host allowlist enforced on client-supplied DSNs and admin URLs.
+// registerQueryMetricsToolWithAllowlist is registerQueryMetricsTool with the
+// historical allowlist argument. The allowlist is ignored here because the
+// admin tools no longer consume request headers or client-supplied targets;
+// target approval and host allowlisting happen once, in pkg/target, before
+// ctxutil.Target is set.
 func registerQueryMetricsToolWithAllowlist(s *server.MCPServer, defaultAdminBaseURL, defaultDatabaseURI string, allowlist *netguard.Allowlist) {
+	_, _, _ = defaultAdminBaseURL, defaultDatabaseURI, allowlist
 	tool := mcp.NewToolWithRawSchema(
 		"query-metrics",
 		"Query KWDB runtime inspection metrics through the admin /ts/query API using a closed set of metric names and millisecond timestamps.",
@@ -359,30 +288,10 @@ func registerQueryMetricsToolWithAllowlist(s *server.MCPServer, defaultAdminBase
 			return mcp.NewToolResultErrorFromErr("Invalid metrics arguments", err), nil
 		}
 
-		headerURI := request.Header.Get("X-Database-URI")
-		headerAdmin := request.Header.Get("X-Admin-Base-URL")
-
-		// X-Database-URI header wins when it carries usable credentials;
-		// otherwise fall back to the registration-time default DSN. Some MCP
-		// clients (notably Claude Code's HTTP transport) auto-inject an
-		// X-Database-URI header like `postgresql://root:@127.0.0.1:26257/...`
-		// — empty user/password and pointing at localhost. That stub header
-		// would otherwise poison admin credentials when the admin endpoint
-		// redirects HTTP→HTTPS and demands Basic Auth. Fall back whenever
-		// the header URI either is missing or parses to empty credentials.
-		effectiveDBURI := headerURI
-		dbFromClient := false
-		if effectiveDBURI == "" || !hasUsableCredentials(effectiveDBURI) {
-			effectiveDBURI = defaultDatabaseURI
-		} else {
-			dbFromClient = true
-		}
-
-		// resolveAdminBaseURL inside admin.go enforces the priority
-		// header → flag → DB URL derivation; pass both tiers through and
-		// let the resolver pick. Multi-tenant callers set headerAdmin to
-		// override the registration-time default without a restart.
-		result, err := executeMetricsQueryWithGuard(ctx, input, headerAdmin, defaultAdminBaseURL, effectiveDBURI, dbFromClient, allowlist)
+		// The handler deliberately does not inspect request.Header. The admin
+		// URL, credentials, and CA come only from the request-scoped target
+		// that the server entrypoint placed in the context after policy checks.
+		result, err := executeMetricsQuery(ctx, input)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("Metrics query failed", err), nil
 		}
@@ -435,21 +344,6 @@ type tsQueryRequestQuery struct {
 	Derivative       int    `json:"derivative"`
 }
 
-// buildTSQueryURL appends the canonical /restapi/ts/query path to a trimmed
-// admin base URL. KaiwuDB enterprise routes the time-series inspection API
-// under /restapi/* (not the CockroachDB-style /_status/* or /ts/query paths
-// used by older builds); POST /restapi/ts/query accepts a JSON body and
-// returns the datapoints in the standard `{"results":[{...}]}` envelope.
-//
-// Historical note: the deleted `query-metrics-history` tool used the
-// /ts/query path that CockroachDB exposed before KaiwuDB forked it; that
-// path was removed in KaiwuDB enterprise 3.3.0 and replaced by
-// /restapi/ts/query. The 3.3.0 dev30 build confirms 200 OK with Basic Auth
-// against this path.
-func buildTSQueryURL(adminBaseURL string) string {
-	return strings.TrimRight(strings.TrimSpace(adminBaseURL), "/") + "/restapi/ts/query"
-}
-
 // mapDownsampler maps the human-readable downsampler name to the integer
 // encoding the admin /ts/query endpoint expects (avg=1, sum=2, max=3, min=4).
 func mapDownsampler(value string) (int, error) {
@@ -492,21 +386,4 @@ func mapDerivative(value string) (int, error) {
 // downstream switch statements can compare against a single canonical form.
 func normalizeEnum(value string) string {
 	return strings.ToLower(strings.TrimSpace(strings.ReplaceAll(value, "-", "_")))
-}
-
-// hasUsableCredentials reports whether the given DSN carries both a non-empty
-// username and a non-empty password. Admin endpoints that redirect HTTP→HTTPS
-// demand Basic Auth; a header DSN with empty credentials (e.g. the stub
-// `postgresql://root:@127.0.0.1:26257/...` injected by some MCP clients)
-// would otherwise be silently picked over the registration-time default
-// and break the auth path.
-func hasUsableCredentials(dsn string) bool {
-	if dsn == "" {
-		return false
-	}
-	info, err := db.ParseDBURL(dsn)
-	if err != nil {
-		return false
-	}
-	return info.User != "" && info.Password != ""
 }

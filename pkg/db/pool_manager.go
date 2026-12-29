@@ -3,22 +3,61 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
-	_ "github.com/lib/pq" // PostgreSQL driver
+	"github.com/lib/pq"
+)
+
+// database/sql can hand a connection directly to a queued caller even with
+// MaxIdleConns=0. Discard dynamic connections on return, before that handoff.
+type singleUseConnector struct{ driver.Connector }
+type contextConn interface {
+	driver.Conn
+	driver.QueryerContext
+	driver.ExecerContext
+	driver.ConnBeginTx
+	driver.ConnPrepareContext
+}
+type singleUseConn struct{ contextConn }
+
+func (singleUseConn) IsValid() bool { return false }
+
+func (c singleUseConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Preserve the context-aware interfaces of the vendored pq connection.
+	cc, ok := conn.(contextConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, fmt.Errorf("database driver lacks context support")
+	}
+	return singleUseConn{cc}, nil
+}
+
+// Hard bounds for a single pool configuration. They keep an accidental or
+// hostile configuration from turning one pool into an unbounded resource sink.
+const (
+	maxPoolOpenConnsLimit = 64
+	maxPoolIdleConnsLimit = 16
+	maxConnLifetimeLimit  = time.Hour
 )
 
 // PoolManager manages database connection pool
 type PoolManager struct {
-	mu               sync.RWMutex
-	db               *sql.DB
-	connectionString string
-	initialized      bool
-	config           PoolConfig
+	mu          sync.RWMutex
+	db          *sql.DB
+	rawDSN      string
+	driverDSN   string
+	redactor    *redactor
+	initialized bool
+	config      PoolConfig
+	request     bool
 }
 
 // PoolConfig represents connection pool configuration
@@ -27,7 +66,7 @@ type PoolConfig struct {
 	MaxIdleConns    int           // Maximum number of idle connections
 	ConnMaxLifetime time.Duration // Maximum lifetime of connections
 	ConnMaxIdleTime time.Duration // Maximum idle time of connections
-	ConnTimeout     time.Duration // Connection timeout for initial connectivity test
+	ConnTimeout     time.Duration // Connection timeout for connectivity test
 }
 
 // DefaultPoolConfig provides default connection pool configuration
@@ -37,6 +76,46 @@ var DefaultPoolConfig = PoolConfig{
 	ConnMaxLifetime: 5 * time.Minute,  // Connection lives for max 5 minutes
 	ConnMaxIdleTime: 30 * time.Second, // Idle connections closed after 30 seconds
 	ConnTimeout:     3 * time.Second,  // Connection timeout for connectivity test
+}
+
+// normalizePoolConfig fills zero fields from DefaultPoolConfig and caps every
+// value so a single pool cannot exceed the hard resource bounds.
+func normalizePoolConfig(cfg PoolConfig) PoolConfig {
+	def := DefaultPoolConfig
+	if cfg.MaxOpenConns <= 0 {
+		cfg.MaxOpenConns = def.MaxOpenConns
+	}
+	if cfg.MaxOpenConns > maxPoolOpenConnsLimit {
+		cfg.MaxOpenConns = maxPoolOpenConnsLimit
+	}
+	if cfg.MaxIdleConns < 0 {
+		cfg.MaxIdleConns = 0
+	}
+	if cfg.MaxIdleConns > maxPoolIdleConnsLimit {
+		cfg.MaxIdleConns = maxPoolIdleConnsLimit
+	}
+	if cfg.MaxIdleConns > cfg.MaxOpenConns {
+		cfg.MaxIdleConns = cfg.MaxOpenConns
+	}
+	if cfg.ConnMaxLifetime <= 0 {
+		cfg.ConnMaxLifetime = def.ConnMaxLifetime
+	}
+	if cfg.ConnMaxLifetime > maxConnLifetimeLimit {
+		cfg.ConnMaxLifetime = maxConnLifetimeLimit
+	}
+	if cfg.ConnMaxIdleTime <= 0 {
+		cfg.ConnMaxIdleTime = def.ConnMaxIdleTime
+	}
+	if cfg.ConnMaxIdleTime > maxConnLifetimeLimit {
+		cfg.ConnMaxIdleTime = maxConnLifetimeLimit
+	}
+	if cfg.ConnTimeout <= 0 {
+		cfg.ConnTimeout = def.ConnTimeout
+	}
+	if cfg.ConnTimeout > MaxTargetConnectTimeout {
+		cfg.ConnTimeout = MaxTargetConnectTimeout
+	}
+	return cfg
 }
 
 var globalPoolMgr *PoolManager
@@ -54,123 +133,126 @@ func GetPoolManager() *PoolManager {
 
 // InitializePool initializes connection pool with lazy loading (no immediate connectivity test)
 func (pm *PoolManager) InitializePool(connectionString string, config ...PoolConfig) error {
+	prepared, err := prepareTarget(connectionString, false)
+	if err != nil {
+		return err
+	}
+	cfg := DefaultPoolConfig
+	if len(config) > 0 {
+		cfg = config[0]
+	}
+	return pm.initializePrepared(prepared, cfg)
+}
+
+// initializePrepared installs a pool for an already-normalized target.
+func (pm *PoolManager) initializePrepared(prepared preparedTarget, config PoolConfig) error {
+	cfg := normalizePoolConfig(config)
+
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	if connectionString == "" {
-		return fmt.Errorf("connection string cannot be empty")
+	if pm.db != nil {
+		_ = pm.db.Close()
+		pm.db = nil
+		pm.initialized = false
 	}
 
-	pm.connectionString = connectionString
-
-	// Use provided config or default config
-	if len(config) > 0 {
-		pm.config = config[0]
-	}
-
-	// Create database connection pool with lazy loading
-	var err error
-	pm.db, err = sql.Open("postgres", pm.connectionString)
+	pqConnector, err := pq.NewConnector(prepared.driverDSN)
 	if err != nil {
-		return fmt.Errorf("failed to create database pool: %s", pm.redact(err.Error()))
+		return fmt.Errorf("failed to create database pool")
 	}
+	var connector driver.Connector = pqConnector
+	if prepared.request {
+		connector = singleUseConnector{pqConnector}
+	}
+	sqlDB := sql.OpenDB(connector)
 
-	// Configure connection pool parameters
-	pm.db.SetMaxOpenConns(pm.config.MaxOpenConns)
-	pm.db.SetMaxIdleConns(pm.config.MaxIdleConns)
-	pm.db.SetConnMaxLifetime(pm.config.ConnMaxLifetime)
-	pm.db.SetConnMaxIdleTime(pm.config.ConnMaxIdleTime)
+	sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
+	sqlDB.SetMaxIdleConns(cfg.MaxIdleConns)
+	sqlDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
+	sqlDB.SetConnMaxIdleTime(cfg.ConnMaxIdleTime)
 
+	pm.db = sqlDB
+	pm.rawDSN = prepared.rawDSN
+	pm.driverDSN = prepared.driverDSN
+	pm.redactor = prepared.redactor
+	pm.config = cfg
+	pm.request = prepared.request
 	pm.initialized = true
 	log.Printf("Database connection pool initialized (max_open: %d, max_idle: %d)",
-		pm.config.MaxOpenConns, pm.config.MaxIdleConns)
-
+		cfg.MaxOpenConns, cfg.MaxIdleConns)
 	return nil
 }
 
 // GetConnection retrieves database connection from the pool
 func (pm *PoolManager) GetConnection(ctx context.Context) (*sql.DB, error) {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
+	ctx = normalizeContext(ctx)
 
-	if !pm.initialized {
+	pm.mu.RLock()
+	sqlDB := pm.db
+	initialized := pm.initialized
+	request := pm.request
+	cfg := pm.config
+	red := pm.redactor
+	pm.mu.RUnlock()
+
+	if !initialized || sqlDB == nil {
 		return nil, fmt.Errorf("database pool not initialized")
 	}
-
-	if pm.db == nil {
-		return nil, fmt.Errorf("database pool is nil")
+	// A disposable connection used for Ping would never serve the actual query.
+	if request {
+		return sqlDB, ctx.Err()
 	}
 
-	// Use ping with timeout to test connection
-	pingCtx, cancel := context.WithTimeout(ctx, pm.config.ConnTimeout)
+	timeout := cfg.ConnTimeout
+	if timeout <= 0 {
+		timeout = DefaultPoolConfig.ConnTimeout
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := pm.db.PingContext(pingCtx); err != nil {
-		// Connection failed, attempt to reinitialize pool
-		pingErr := pm.redact(err.Error())
-		log.Printf("Database connection test failed, attempting to reinitialize: %s", pingErr)
-
-		if reinitErr := pm.reinitializePool(); reinitErr != nil {
-			return nil, fmt.Errorf("failed to reinitialize database pool: %s (original error: %s)", reinitErr, pingErr)
-		}
-
-		// Test connection again
-		if err := pm.db.PingContext(pingCtx); err != nil {
-			return nil, fmt.Errorf("database connection still unavailable after reinitialize: %s", pm.redact(err.Error()))
-		}
+	if err := sqlDB.PingContext(pingCtx); err != nil {
+		// Do not log or return driver text verbatim: it may contain the DSN,
+		// credentials, certificate paths or server error details.
+		return nil, red.sanitizeError(fmt.Errorf("database connection unavailable: %w", err))
 	}
-
-	return pm.db, nil
+	return sqlDB, nil
 }
 
-// reinitializePool reinitializes the connection pool
-func (pm *PoolManager) reinitializePool() error {
-	// Close old connection pool
-	if pm.db != nil {
-		pm.db.Close()
+// redactorSnapshot returns the current pool's redactor for sanitizing errors
+// produced by callbacks that run outside the pool manager.
+func (pm *PoolManager) redactorSnapshot() *redactor {
+	if pm == nil {
+		return nil
 	}
-
-	// Recreate connection pool
-	var err error
-	pm.db, err = sql.Open("postgres", pm.connectionString)
-	if err != nil {
-		return fmt.Errorf("failed to recreate database pool: %s", pm.redact(err.Error()))
-	}
-
-	// Reconfigure connection pool parameters
-	pm.db.SetMaxOpenConns(pm.config.MaxOpenConns)
-	pm.db.SetMaxIdleConns(pm.config.MaxIdleConns)
-	pm.db.SetConnMaxLifetime(pm.config.ConnMaxLifetime)
-	pm.db.SetConnMaxIdleTime(pm.config.ConnMaxIdleTime)
-
-	log.Println("Database connection pool reinitialized")
-	return nil
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.redactor
 }
 
 // redact removes the connection string and any decoded password from an error
-// message before it is returned to a client or written to a log. Database
-// drivers such as lib/pq echo the whole DSN inside URL parse errors while
-// connecting, which would otherwise leak credentials from client-supplied
-// X-Database-URI headers.
+// message before it is returned to a client or written to a log.
 func (pm *PoolManager) redact(message string) string {
-	if message == "" || pm.connectionString == "" {
-		return message
-	}
-	redacted := strings.ReplaceAll(message, pm.connectionString, "[REDACTED]")
-	if info, err := ParseDBURL(pm.connectionString); err == nil && info.Password != "" {
-		redacted = strings.ReplaceAll(redacted, info.Password, "[REDACTED]")
-	}
-	return redacted
+	pm.mu.RLock()
+	red := pm.redactor
+	pm.mu.RUnlock()
+	return red.sanitize(message)
 }
 
-// ExecuteWithConnection executes database operations using connection pool
+// ExecuteWithConnection executes database operations using the bounded pool.
+// Errors from both acquisition and fn are sanitized with the pool's redactor.
 func (pm *PoolManager) ExecuteWithConnection(ctx context.Context, fn func(*sql.DB) error) error {
-	db, err := pm.GetConnection(ctx)
+	sqlDB, err := pm.GetConnection(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get database connection: %v", err)
+		return err
 	}
-
-	return fn(db)
+	if err := fn(sqlDB); err != nil {
+		pm.mu.RLock()
+		red := pm.redactor
+		pm.mu.RUnlock()
+		return red.sanitizeError(err)
+	}
+	return nil
 }
 
 // GetStats returns connection pool statistics
@@ -194,6 +276,9 @@ func (pm *PoolManager) Close() error {
 		err := pm.db.Close()
 		pm.db = nil
 		pm.initialized = false
+		pm.redactor = nil
+		pm.rawDSN = ""
+		pm.driverDSN = ""
 		log.Println("Database connection pool closed")
 		return err
 	}
@@ -206,4 +291,11 @@ func (pm *PoolManager) IsInitialized() bool {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	return pm.initialized
+}
+
+// Config returns a copy of the effective pool configuration.
+func (pm *PoolManager) Config() PoolConfig {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.config
 }

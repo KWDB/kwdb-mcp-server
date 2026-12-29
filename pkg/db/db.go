@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"math"
 	"regexp"
 	"strings"
@@ -25,29 +24,30 @@ func GetTables() ([]string, error) {
 
 // GetTablesWithContext retrieves table names with context
 func GetTablesWithContext(ctx context.Context) ([]string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	var tables []string
-
-	poolMgr := GetPoolManager()
-	err := poolMgr.ExecuteWithConnection(ctx, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, `
-			SELECT table_name 
-			FROM information_schema.tables 
+	err := executeWithConnection(ctx, "", func(sqlDB *sql.DB) error {
+		_, rows, err := queryTableLimited(ctx, sqlDB, `
+			SELECT table_name
+			FROM information_schema.tables
 			WHERE table_schema = 'public'
-		`)
+		`, nil, limits)
 		if err != nil {
-			return fmt.Errorf("failed to query tables: %v", err)
+			return fmt.Errorf("failed to query tables: %w", err)
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var tableName string
-			if err := rows.Scan(&tableName); err != nil {
-				return fmt.Errorf("failed to scan table name: %v", err)
+		for _, row := range rows {
+			if len(row) == 0 {
+				continue
 			}
-			tables = append(tables, tableName)
+			if name, ok := row[0].(string); ok {
+				tables = append(tables, name)
+			}
 		}
-
-		return rows.Err()
+		return nil
 	})
 
 	return tables, err
@@ -60,48 +60,24 @@ func GetTableColumns(tableName string) ([]map[string]interface{}, error) {
 
 // GetTableColumnsWithContext retrieves table structure with context
 func GetTableColumnsWithContext(ctx context.Context, tableName string) ([]map[string]interface{}, error) {
+	return getTableColumnsWithTarget(ctx, "", tableName)
+}
+
+func getTableColumnsWithTarget(ctx context.Context, explicitURI, tableName string) ([]map[string]interface{}, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	var result []map[string]interface{}
-
-	poolMgr := GetPoolManager()
-	err := poolMgr.ExecuteWithConnection(ctx, func(db *sql.DB) error {
+	err := executeWithConnection(ctx, explicitURI, func(sqlDB *sql.DB) error {
 		showColumnsQuery := fmt.Sprintf("SHOW COLUMNS FROM %s WITH COMMENT", tableName)
-		rows, err := db.QueryContext(ctx, showColumnsQuery)
+		rows, err := queryRowsLimited(ctx, sqlDB, showColumnsQuery, nil, limits)
 		if err != nil {
-			return fmt.Errorf("failed to get table columns: %v", err)
+			return fmt.Errorf("failed to get table columns: %w", err)
 		}
-		defer rows.Close()
-
-		// 获取列名
-		columns, err := rows.Columns()
-		if err != nil {
-			return fmt.Errorf("failed to get column names: %v", err)
-		}
-
-		// 处理结果
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-
-		for rows.Next() {
-			// 初始化指针数组
-			for i := range columns {
-				valuePtrs[i] = &values[i]
-			}
-
-			// 扫描行数据
-			if err := rows.Scan(valuePtrs...); err != nil {
-				return fmt.Errorf("failed to scan column info: %v", err)
-			}
-
-			// 创建列信息映射
-			colInfo := make(map[string]interface{})
-			for i, col := range columns {
-				colInfo[col] = normalizeSQLValue(values[i])
-			}
-
-			result = append(result, colInfo)
-		}
-
-		return rows.Err()
+		result = rows
+		return nil
 	})
 
 	return result, err
@@ -147,59 +123,21 @@ func ExecuteQuery(query string) ([]map[string]interface{}, error) {
 
 // ExecuteQueryWithContext executes queries with context
 func ExecuteQueryWithContext(ctx context.Context, query string) ([]map[string]interface{}, error) {
-	// 检查查询类型
-	isWrite, opName := ClassifyQuery(query)
-	if isWrite {
+	return executeReadOnly(ctx, "", query)
+}
+
+// ExecuteQueryWithArgsContext executes a read-only parameterized query against
+// the target selected by ctx. Arguments are passed to the driver unchanged and
+// are never logged.
+func ExecuteQueryWithArgsContext(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	return executeReadOnly(ctx, "", query, args...)
+}
+
+func executeReadOnly(ctx context.Context, explicitURI, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	if isWrite, opName := ClassifyQuery(query); isWrite {
 		return nil, fmt.Errorf("write operation not allowed in read-query: %s", opName)
 	}
-
-	var result []map[string]interface{}
-
-	poolMgr := GetPoolManager()
-	err := poolMgr.ExecuteWithConnection(ctx, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("query execution failed: %v", err)
-		}
-		defer rows.Close()
-
-		// 获取列名
-		columns, err := rows.Columns()
-		if err != nil {
-			return fmt.Errorf("failed to get column names: %v", err)
-		}
-
-		// 处理结果集
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-
-		for rows.Next() {
-			// 初始化指针数组
-			for i := range columns {
-				valuePtrs[i] = &values[i]
-			}
-
-			// 扫描行数据
-			if err := rows.Scan(valuePtrs...); err != nil {
-				return fmt.Errorf("failed to scan row: %v", err)
-			}
-
-			// 创建行映射
-			row := make(map[string]interface{})
-			for i, col := range columns {
-				row[col] = normalizeSQLValue(values[i])
-			}
-			result = append(result, row)
-		}
-
-		return rows.Err()
-	})
-
-	if err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return executeReadQuery(ctx, explicitURI, query, args...)
 }
 
 // ExecuteWriteQuery executes write operations using connection pool
@@ -209,89 +147,17 @@ func ExecuteWriteQuery(query string) (int64, error) {
 
 // ExecuteWriteQueryWithContext executes write operations with context
 func ExecuteWriteQueryWithContext(ctx context.Context, query string) (int64, error) {
-	// 检查查询类型
 	isWrite, _ := ClassifyQuery(query)
 	if !isWrite {
 		return 0, fmt.Errorf("not a write operation: expected INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, etc")
 	}
-
-	var rowsAffected int64
-
-	poolMgr := GetPoolManager()
-	err := poolMgr.ExecuteWithConnection(ctx, func(db *sql.DB) error {
-		result, err := db.ExecContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("write operation failed: %v", err)
-		}
-
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("failed to get affected rows: %v", err)
-		}
-
-		rowsAffected = affected
-		return nil
-	})
-
-	return rowsAffected, err
+	return executeWriteQuery(ctx, "", query)
 }
 
 // ExecuteQueryWithURI 使用指定数据库 URI 执行只读查询。
 // 该方法用于无状态多租户场景，每次调用都必须提供完整的数据库 URI。
 func ExecuteQueryWithURI(ctx context.Context, connectionString, query string) ([]map[string]interface{}, error) {
-	// 检查查询类型
-	isWrite, opName := ClassifyQuery(query)
-	if isWrite {
-		return nil, fmt.Errorf("write operation not allowed in read-query: %s", opName)
-	}
-
-	var result []map[string]interface{}
-
-	multiPoolMgr := GetMultiPoolManager()
-	err := multiPoolMgr.ExecuteWithURI(ctx, connectionString, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("query execution failed: %v", err)
-		}
-		defer rows.Close()
-
-		// 获取列名
-		columns, err := rows.Columns()
-		if err != nil {
-			return fmt.Errorf("failed to get column names: %v", err)
-		}
-
-		// 处理结果集
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-
-		for rows.Next() {
-			// 初始化指针数组
-			for i := range columns {
-				valuePtrs[i] = &values[i]
-			}
-
-			// 扫描行数据
-			if err := rows.Scan(valuePtrs...); err != nil {
-				return fmt.Errorf("failed to scan row: %v", err)
-			}
-
-			// 创建行映射
-			row := make(map[string]interface{})
-			for i, col := range columns {
-				row[col] = normalizeSQLValue(values[i])
-			}
-			result = append(result, row)
-		}
-
-		return rows.Err()
-	})
-
-	if err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return executeReadOnly(ctx, connectionString, query)
 }
 
 func normalizeSQLValue(value interface{}) interface{} {
@@ -316,31 +182,11 @@ func normalizeSQLValue(value interface{}) interface{} {
 // ExecuteWriteQueryWithURI 使用指定数据库 URI 执行写操作。
 // 该方法用于无状态多租户场景，每次调用都必须提供完整的数据库 URI。
 func ExecuteWriteQueryWithURI(ctx context.Context, connectionString, query string) (int64, error) {
-	// 检查查询类型
 	isWrite, _ := ClassifyQuery(query)
 	if !isWrite {
 		return 0, fmt.Errorf("not a write operation: expected INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, etc")
 	}
-
-	var rowsAffected int64
-
-	multiPoolMgr := GetMultiPoolManager()
-	err := multiPoolMgr.ExecuteWithURI(ctx, connectionString, func(db *sql.DB) error {
-		result, err := db.ExecContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("write operation failed: %v", err)
-		}
-
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("failed to get affected rows: %v", err)
-		}
-
-		rowsAffected = affected
-		return nil
-	})
-
-	return rowsAffected, err
+	return executeWriteQuery(ctx, connectionString, query)
 }
 
 // Close closes the connection pool
@@ -380,6 +226,12 @@ func GetDatabaseInfoByName(dbName string) (DatabaseInfo, error) {
 	return getDatabaseInfoByNameWithExecutor(context.Background(), "", dbName, false)
 }
 
+// GetDatabaseInfoByNameWithContext retrieves database information using the
+// fixed or request-scoped target carried by ctx.
+func GetDatabaseInfoByNameWithContext(ctx context.Context, dbName string) (DatabaseInfo, error) {
+	return getDatabaseInfoByNameWithExecutor(ctx, "", dbName, false)
+}
+
 // GetDatabaseInfoByNameWithURI 使用指定数据库 URI 获取某个数据库的信息（多租户场景）。
 func GetDatabaseInfoByNameWithURI(ctx context.Context, connectionString, dbName string) (DatabaseInfo, error) {
 	return getDatabaseInfoByNameWithExecutor(ctx, connectionString, dbName, true)
@@ -387,19 +239,25 @@ func GetDatabaseInfoByNameWithURI(ctx context.Context, connectionString, dbName 
 
 // getDatabaseInfoByNameWithExecutor 共享单库/多租户实现，避免复制复杂的解析逻辑。
 func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, dbName string, useURI bool) (DatabaseInfo, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
+	uri := ""
+	if useURI {
+		uri = connectionString
+	}
 	exec := func(fn func(*sql.DB) error) error {
-		if useURI {
-			return GetMultiPoolManager().ExecuteWithURI(ctx, connectionString, fn)
-		}
-		return GetPoolManager().ExecuteWithConnection(ctx, fn)
+		return executeWithConnection(ctx, uri, fn)
 	}
 
 	// Query database version
 	var version string
 	err := exec(func(db *sql.DB) error {
-		err := db.QueryRow("SELECT version()").Scan(&version)
+		err := db.QueryRowContext(ctx, "SELECT version()").Scan(&version)
 		if err != nil {
-			return fmt.Errorf("failed to get database version: %v", err)
+			return fmt.Errorf("failed to get database version: %w", err)
 		}
 		return nil
 	})
@@ -413,106 +271,57 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 
 	// Use SHOW DATABASES WITH COMMENT to get engine type and comment
 	showDBQuery := `SHOW DATABASES WITH COMMENT`
-	var showDBErr error
 	err = exec(func(db *sql.DB) error {
-		rows, err := db.Query(showDBQuery)
-		if err != nil {
-			showDBErr = err
-			// If error, set default values but return the database name as provided
+		columns, rows, qerr := queryTableLimited(ctx, db, showDBQuery, nil, limits)
+		if qerr != nil {
+			// Keep the historical fallback: a failed SHOW DATABASES still
+			// reports the supplied database name with the default engine type.
 			engineType = "KaiwuDB"
-			// Log the error but continue
-			log.Printf("Warning: Failed to execute SHOW DATABASES WITH COMMENT: %v\n", err)
-			return nil // Continue execution even on error
+			return nil
 		}
-		defer rows.Close()
 
-		// Get column names to handle different column orders
-		columns, err := rows.Columns()
-		if err != nil {
-			log.Printf("Warning: Failed to get column names: %v\n", err)
-			engineType = "KaiwuDB"
-		} else {
-			// Find the index of database_name, engine_type and comment columns
-			dbNameIdx := -1
-			engineTypeIdx := -1
-			commentIdx := -1
-			for i, col := range columns {
-				switch strings.ToLower(col) {
-				case "database_name":
-					dbNameIdx = i
-				case "engine_type":
-					engineTypeIdx = i
-				case "comment":
-					commentIdx = i
-				}
-			}
-
-			if dbNameIdx == -1 || engineTypeIdx == -1 {
-				log.Printf("Warning: Could not find database_name or engine_type columns in SHOW DATABASES result\n")
-				engineType = "KaiwuDB"
-			} else {
-				// Scan through results to find the matching database
-				found := false
-				for rows.Next() {
-					// Create a slice to hold all column values
-					values := make([]interface{}, len(columns))
-					valuePtrs := make([]interface{}, len(columns))
-					for i := range values {
-						valuePtrs[i] = &values[i]
-					}
-
-					if err := rows.Scan(valuePtrs...); err != nil {
-						log.Printf("Warning: Failed to scan database row: %v\n", err)
-						continue
-					}
-
-					// Extract database name and engine type from the scanned values
-					var dbNameResult, engineTypeResult string
-					if dbVal := values[dbNameIdx]; dbVal != nil {
-						if byteVal, ok := dbVal.([]byte); ok {
-							dbNameResult = string(byteVal)
-						} else if strVal, ok := dbVal.(string); ok {
-							dbNameResult = strVal
-						}
-					}
-
-					if engineVal := values[engineTypeIdx]; engineVal != nil {
-						if byteVal, ok := engineVal.([]byte); ok {
-							engineTypeResult = string(byteVal)
-						} else if strVal, ok := engineVal.(string); ok {
-							engineTypeResult = strVal
-						}
-					}
-
-					// Extract comment if available
-					if commentIdx != -1 && dbNameResult == dbName {
-						if commentVal := values[commentIdx]; commentVal != nil {
-							if byteVal, ok := commentVal.([]byte); ok {
-								comment = string(byteVal)
-							} else if strVal, ok := commentVal.(string); ok {
-								comment = strVal
-							}
-							// Handle NULL comment values
-							if comment == "NULL" {
-								comment = ""
-							}
-						}
-					}
-
-					if dbNameResult == dbName {
-						engineType = engineTypeResult
-						found = true
-						break
-					}
-				}
-
-				if !found {
-					engineType = "KaiwuDB"
-					log.Printf("Warning: Database %s not found in SHOW DATABASES results\n", dbName)
-				}
+		dbNameIdx := -1
+		engineTypeIdx := -1
+		commentIdx := -1
+		for i, col := range columns {
+			switch strings.ToLower(col) {
+			case "database_name":
+				dbNameIdx = i
+			case "engine_type":
+				engineTypeIdx = i
+			case "comment":
+				commentIdx = i
 			}
 		}
-		return showDBErr // Return the error from SHOW DATABASES
+		if dbNameIdx == -1 || engineTypeIdx == -1 {
+			engineType = "KaiwuDB"
+			return nil
+		}
+
+		found := false
+		for _, row := range rows {
+			name, _ := row[dbNameIdx].(string)
+			if name != dbName {
+				continue
+			}
+			if et, ok := row[engineTypeIdx].(string); ok {
+				engineType = et
+			}
+			if commentIdx != -1 {
+				if c, ok := row[commentIdx].(string); ok {
+					comment = c
+					if comment == "NULL" {
+						comment = ""
+					}
+				}
+			}
+			found = true
+			break
+		}
+		if !found {
+			engineType = "KaiwuDB"
+		}
+		return nil
 	})
 
 	if err != nil {
@@ -525,20 +334,18 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 	// Add database encoding
 	var encoding string
 	encodingQuery := `
-		SELECT pg_encoding_to_char(encoding) 
-		FROM pg_database 
+		SELECT pg_encoding_to_char(encoding)
+		FROM pg_database
 		WHERE datname = $1
 	`
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		err := db.QueryRow(encodingQuery, dbName).Scan(&encoding)
+	err = exec(func(db *sql.DB) error {
+		err := db.QueryRowContext(ctx, encodingQuery, dbName).Scan(&encoding)
 		if err == nil {
 			properties["encoding"] = encoding
 		}
 		return err
 	})
-	if err != nil {
-		log.Printf("Warning: Failed to get database encoding: %v\n", err)
-	}
+	_ = err // optional property: absence is not fatal
 
 	// Add database owner
 	var owner sql.NullString
@@ -547,8 +354,8 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		FROM pg_catalog.pg_database d
 		WHERE d.datname = $1
 	`
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		err := db.QueryRow(ownerQuery, dbName).Scan(&owner)
+	err = exec(func(db *sql.DB) error {
+		err := db.QueryRowContext(ctx, ownerQuery, dbName).Scan(&owner)
 		if err == nil {
 			if owner.Valid {
 				properties["owner"] = owner.String
@@ -558,9 +365,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		}
 		return err
 	})
-	if err != nil {
-		log.Printf("Warning: Failed to get database owner: %v\n", err)
-	}
+	_ = err // optional property: absence is not fatal
 
 	// Add database creation time information
 	var creationTime sql.NullString
@@ -569,8 +374,8 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		FROM kwdb_internal.tables
 		WHERE database_name = $1
 	`
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		err := db.QueryRow(timeQuery, dbName).Scan(&creationTime)
+	err = exec(func(db *sql.DB) error {
+		err := db.QueryRowContext(ctx, timeQuery, dbName).Scan(&creationTime)
 		if err == nil {
 			if creationTime.Valid {
 				properties["creation_time"] = creationTime.String
@@ -583,9 +388,7 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 		}
 		return err
 	})
-	if err != nil {
-		log.Printf("Warning: Failed to get database creation time: %v\n", err)
-	}
+	_ = err // optional property: absence is not fatal
 
 	// Return database info
 	return DatabaseInfo{
@@ -599,12 +402,23 @@ func getDatabaseInfoByNameWithExecutor(ctx context.Context, connectionString, db
 
 // GetTableExampleQueries generates example queries for a specific table
 func GetTableExampleQueries(tableName string) (map[string][]string, error) {
+	return GetTableExampleQueriesWithContext(context.Background(), tableName)
+}
+
+// GetTableExampleQueriesWithContext generates example queries using the
+// target selected by ctx.
+func GetTableExampleQueriesWithContext(ctx context.Context, tableName string) (map[string][]string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	// Verify table exists
 	var exists bool
-	err := GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = $1)", tableName).Scan(&exists)
+	err := executeWithConnection(ctx, "", func(db *sql.DB) error {
+		err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = $1)", tableName).Scan(&exists)
 		if err != nil {
-			return fmt.Errorf("failed to check if table exists: %v", err)
+			return fmt.Errorf("failed to check if table exists: %w", err)
 		}
 		return nil
 	})
@@ -616,9 +430,9 @@ func GetTableExampleQueries(tableName string) (map[string][]string, error) {
 	}
 
 	// Get table columns
-	columns, err := GetTableColumns(tableName)
+	columns, err := GetTableColumnsWithContext(ctx, tableName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get table columns: %v", err)
+		return nil, fmt.Errorf("failed to get table columns: %w", err)
 	}
 
 	// Generate example queries
@@ -800,58 +614,59 @@ func generateWriteExamples(tableName string, columns []map[string]interface{}) [
 
 // GetTablesForDatabase returns a list of all tables in the specified database
 func GetTablesForDatabase(databaseName string) ([]string, error) {
+	return GetTablesForDatabaseWithContext(context.Background(), databaseName)
+}
+
+// GetTablesForDatabaseWithContext returns a list of all tables in the
+// specified database using the target selected by ctx.
+func GetTablesForDatabaseWithContext(ctx context.Context, databaseName string) ([]string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	// Try different query approaches to get tables for the specified database
 
 	// First approach: Using information_schema with table_catalog filter
-	query := `
-		SELECT table_name 
-		FROM information_schema.tables 
-		WHERE table_schema = 'public' 
+	firstQuery := `
+		SELECT table_name
+		FROM information_schema.tables
+		WHERE table_schema = 'public'
 		AND table_catalog = $1
 		AND table_type = 'BASE TABLE'
 		ORDER BY table_name
 	`
+	fallbackQuery := `
+		SELECT tablename
+		FROM pg_catalog.pg_tables
+		WHERE schemaname = 'public'
+		ORDER BY tablename
+	`
 
 	var tables []string
-	var err error
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		rows, err := db.Query(query, databaseName)
-		if err != nil {
-			// If the first approach fails, try an alternative approach
-			log.Printf("Warning: First approach to get tables for database %s failed: %v\n", databaseName, err)
-
-			// Second approach: Try to use pg_tables
-			query = `
-				SELECT tablename 
-				FROM pg_catalog.pg_tables 
-				WHERE schemaname = 'public'
-				ORDER BY tablename
-			`
-
-			// If we're querying the current database, we can use this query directly
-			if databaseName == getCurrentDatabase() {
-				rows, err = db.Query(query)
-				if err != nil {
-					return fmt.Errorf("failed to get tables for database %s: %v", databaseName, err)
-				}
-			} else {
-				// For other databases, we might want to
-				// create a temporary connection to the target database
+	err := executeWithConnection(ctx, "", func(db *sql.DB) error {
+		_, rows, qerr := queryTableLimited(ctx, db, firstQuery, []interface{}{databaseName}, limits)
+		if qerr != nil {
+			// Fall back to pg_tables only when we are connected to the
+			// requested database; another database cannot be listed safely
+			// over the same SQL target.
+			if databaseName != getCurrentDatabaseWithTarget(ctx, "") {
 				return fmt.Errorf("cannot list tables for database %s: not connected to this database", databaseName)
 			}
-		}
-
-		defer rows.Close()
-
-		for rows.Next() {
-			var tableName string
-			if err := rows.Scan(&tableName); err != nil {
-				return fmt.Errorf("failed to scan table name: %v", err)
+			_, rows, qerr = queryTableLimited(ctx, db, fallbackQuery, nil, limits)
+			if qerr != nil {
+				return fmt.Errorf("failed to get tables for database %s: %w", databaseName, qerr)
 			}
-			tables = append(tables, tableName)
 		}
-
-		return rows.Err()
+		for _, row := range rows {
+			if len(row) == 0 {
+				continue
+			}
+			if name, ok := row[0].(string); ok {
+				tables = append(tables, name)
+			}
+		}
+		return nil
 	})
 
 	if err != nil {
@@ -863,14 +678,18 @@ func GetTablesForDatabase(databaseName string) ([]string, error) {
 
 // getCurrentDatabase returns the name of the current database
 func getCurrentDatabase() string {
+	return getCurrentDatabaseWithTarget(context.Background(), "")
+}
+
+func getCurrentDatabaseWithTarget(ctx context.Context, explicitURI string) string {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	var dbName string
-	err := GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		err := db.QueryRow("SELECT current_database()").Scan(&dbName)
-		if err != nil {
-			log.Printf("Warning: Failed to get current database name: %v\n", err)
-			return err
-		}
-		return nil
+	err := executeWithConnection(ctx, explicitURI, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName)
 	})
 	if err != nil {
 		return ""
@@ -883,31 +702,44 @@ func GetCurrentDatabase() string {
 	return getCurrentDatabase()
 }
 
+// GetCurrentDatabaseWithContext returns the current database name using the
+// target selected by ctx.
+func GetCurrentDatabaseWithContext(ctx context.Context) string {
+	return getCurrentDatabaseWithTarget(ctx, "")
+}
+
 // GetDatabases returns a list of all databases in the KaiwuDB instance
 func GetDatabases() ([]string, error) {
+	return GetDatabasesWithContext(context.Background())
+}
+
+// GetDatabasesWithContext lists databases using the target selected by ctx.
+func GetDatabasesWithContext(ctx context.Context) ([]string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	// Query to list all databases
 	var databases []string
-	var err error
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		rows, err := db.Query(`
-			SELECT datname 
-			FROM pg_database 
+	err := executeWithConnection(ctx, "", func(db *sql.DB) error {
+		_, rows, qerr := queryTableLimited(ctx, db, `
+			SELECT datname
+			FROM pg_database
 			WHERE datistemplate = false
-		`)
-		if err != nil {
-			return fmt.Errorf("failed to list databases: %v", err)
+		`, nil, limits)
+		if qerr != nil {
+			return fmt.Errorf("failed to list databases: %w", qerr)
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var dbName string
-			if err := rows.Scan(&dbName); err != nil {
-				return fmt.Errorf("failed to scan database name: %v", err)
+		for _, row := range rows {
+			if len(row) == 0 {
+				continue
 			}
-			databases = append(databases, dbName)
+			if dbName, ok := row[0].(string); ok {
+				databases = append(databases, dbName)
+			}
 		}
-
-		return rows.Err()
+		return nil
 	})
 
 	if err != nil {
@@ -927,27 +759,40 @@ type ProductInfo struct {
 
 // GetProductInfo returns information about the KWDB product
 func GetProductInfo() (ProductInfo, error) {
-	return getProductInfoWithExecutor(func(fn func(*sql.DB) error) error {
-		return GetPoolManager().ExecuteWithConnection(context.Background(), fn)
+	return GetProductInfoWithContext(context.Background())
+}
+
+// GetProductInfoWithContext returns product information using the target
+// selected by ctx.
+func GetProductInfoWithContext(ctx context.Context) (ProductInfo, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+	return getProductInfoWithExecutor(ctx, func(fn func(*sql.DB) error) error {
+		return executeWithConnection(ctx, "", fn)
 	})
 }
 
 // GetProductInfoWithURI 使用指定数据库 URI 获取产品信息（用于无状态多租户场景）。
 func GetProductInfoWithURI(ctx context.Context, connectionString string) (ProductInfo, error) {
-	multiPoolMgr := GetMultiPoolManager()
-	return getProductInfoWithExecutor(func(fn func(*sql.DB) error) error {
-		return multiPoolMgr.ExecuteWithURI(ctx, connectionString, fn)
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+	return getProductInfoWithExecutor(ctx, func(fn func(*sql.DB) error) error {
+		return executeWithConnection(ctx, connectionString, fn)
 	})
 }
 
 // getProductInfoWithExecutor 复用 ProductInfo 的查询与解析逻辑，避免默认池与多租户实现重复代码。
-func getProductInfoWithExecutor(exec func(func(*sql.DB) error) error) (ProductInfo, error) {
+func getProductInfoWithExecutor(ctx context.Context, exec func(func(*sql.DB) error) error) (ProductInfo, error) {
 	// Query database version
 	var versionStr string
 	err := exec(func(db *sql.DB) error {
-		err := db.QueryRow("SELECT version()").Scan(&versionStr)
+		err := db.QueryRowContext(ctx, "SELECT version()").Scan(&versionStr)
 		if err != nil {
-			return fmt.Errorf("failed to get database version: %v", err)
+			return fmt.Errorf("failed to get database version: %w", err)
 		}
 		return nil
 	})
@@ -1018,26 +863,25 @@ func getProductInfoWithExecutor(exec func(func(*sql.DB) error) error) (ProductIn
 
 // GetTableMetadata returns the metadata of a table, including indexes, primary key, and table type
 func GetTableMetadata(tableName string) (map[string]interface{}, error) {
+	return GetTableMetadataWithContext(context.Background(), tableName)
+}
+
+// GetTableMetadataWithContext returns table metadata using the target
+// selected by ctx.
+func GetTableMetadataWithContext(ctx context.Context, tableName string) (map[string]interface{}, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	metadata := make(map[string]interface{})
 
-	// Get table type and storage engine using SHOW CREATE TABLE
-	var createTableSQL string
-	var err error
-	err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
+	err := executeWithConnection(ctx, "", func(db *sql.DB) error {
 		query := fmt.Sprintf("SHOW CREATE TABLE %s", tableName)
-		rows, err := db.Query(query)
-		if err != nil {
-			return fmt.Errorf("failed to get CREATE TABLE statement: %v", err)
+		columns, rows, qerr := queryTableLimited(ctx, db, query, nil, limits)
+		if qerr != nil {
+			return fmt.Errorf("failed to get CREATE TABLE statement: %w", qerr)
 		}
-		defer rows.Close()
-
-		// Get column names
-		columns, err := rows.Columns()
-		if err != nil {
-			return fmt.Errorf("failed to get column names: %v", err)
-		}
-
-		// Find create_statement column index
 		createColumnIndex := -1
 		for i, col := range columns {
 			if strings.ToLower(col) == "create_statement" {
@@ -1045,133 +889,125 @@ func GetTableMetadata(tableName string) (map[string]interface{}, error) {
 				break
 			}
 		}
-
 		if createColumnIndex == -1 {
 			return fmt.Errorf("create_statement column not found in SHOW CREATE TABLE result")
 		}
-
-		// Scan row data
-		if rows.Next() {
-			// Initialize values slice for scanning
-			values := make([]interface{}, len(columns))
-			valuePtrs := make([]interface{}, len(columns))
-			for i := range values {
-				valuePtrs[i] = &values[i]
-			}
-
-			// Scan row
-			if err := rows.Scan(valuePtrs...); err != nil {
-				return fmt.Errorf("failed to scan SHOW CREATE TABLE row: %v", err)
-			}
-
-			// Extract create statement
-			val := values[createColumnIndex]
-			if byteVal, ok := val.([]byte); ok {
-				createTableSQL = string(byteVal)
-			} else if strVal, ok := val.(string); ok {
-				createTableSQL = strVal
-			} else {
-				return fmt.Errorf("unexpected type for create_statement column")
-			}
-		} else {
+		if len(rows) == 0 || createColumnIndex >= len(rows[0]) {
 			return fmt.Errorf("no rows returned by SHOW CREATE TABLE %s", tableName)
 		}
+		createTableSQL, ok := rows[0][createColumnIndex].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for create_statement column")
+		}
 
-		// Determine table type and comment using SHOW TABLES WITH COMMENT
-		var tableType string
-		var tableComment string
+		tableType := ""
+		tableComment := ""
 
-		// 获取所有表的类型和注释信息
-		tableTypeQuery := `SHOW TABLES WITH COMMENT`
-		var showTableTypesErr error
-		err = GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-			rows, err := db.Query(tableTypeQuery)
-			if err != nil {
-				showTableTypesErr = err
-				log.Printf("Warning: Failed to get table types from SHOW TABLES WITH COMMENT: %v\n", err)
-				if strings.Contains(createTableSQL, "TAGS") || strings.Contains(createTableSQL, "TIME SERIES") {
-					tableType = "TIME SERIES TABLE"
-				} else {
-					tableType = "BASE TABLE"
+		// SHOW TABLES WITH COMMENT supplies the table type and comment. A
+		// failure here is non-fatal, matching the historical fallback.
+		typeColumns, typeRows, terr := queryTableLimited(ctx, db, `SHOW TABLES WITH COMMENT`, nil, limits)
+		if terr == nil {
+			tableIdx, typeIdx, commentIdx := -1, -1, -1
+			for i, col := range typeColumns {
+				switch strings.ToLower(col) {
+				case "table_name":
+					tableIdx = i
+				case "table_type":
+					typeIdx = i
+				case "comment":
+					commentIdx = i
 				}
-				tableComment = "" // 设置默认空注释
-				return nil        // Continue execution even on error
 			}
-			defer rows.Close()
-			// 遍历结果找到目标表
-			found := false
-			var currentTable, currentType, currentComment string
-			for rows.Next() {
-				if err := rows.Scan(&currentTable, &currentType, &currentComment); err != nil {
-					log.Printf("Warning: Error scanning table type and comment: %v\n", err)
-					continue
+			// Legacy positional fallback when column names differ.
+			if tableIdx == -1 && len(typeColumns) >= 2 {
+				tableIdx = 0
+				typeIdx = 1
+				if len(typeColumns) > 2 {
+					commentIdx = 2
 				}
-				if currentTable == tableName {
-					tableType = currentType
-					tableComment = currentComment
-					// Handle NULL comment values
-					if tableComment == "NULL" {
-						tableComment = ""
+			}
+			if tableIdx != -1 && typeIdx != -1 {
+				found := false
+				for _, row := range typeRows {
+					if tableIdx >= len(row) || typeIdx >= len(row) {
+						continue
+					}
+					currentTable, _ := row[tableIdx].(string)
+					if currentTable != tableName {
+						continue
+					}
+					if v, ok := row[typeIdx].(string); ok {
+						tableType = v
+					}
+					if commentIdx != -1 && commentIdx < len(row) {
+						if v, ok := row[commentIdx].(string); ok {
+							tableComment = v
+							if tableComment == "NULL" {
+								tableComment = ""
+							}
+						}
 					}
 					found = true
 					break
 				}
-			}
-			if !found {
-				// 如果在SHOW TABLES结果中没找到，使用默认推断
-				if strings.Contains(createTableSQL, "TAGS") || strings.Contains(createTableSQL, "TIME SERIES") {
-					tableType = "TIME SERIES TABLE"
-				} else {
-					tableType = "BASE TABLE"
+				if !found {
+					tableType = inferTableType(createTableSQL)
+					tableComment = ""
 				}
-				tableComment = "" // 设置默认空注释
+			} else {
+				tableType = inferTableType(createTableSQL)
 			}
-			return showTableTypesErr // Return the error from SHOW TABLES WITH COMMENT
-		})
-
-		if err != nil {
-			return err
+		} else {
+			tableType = inferTableType(createTableSQL)
 		}
 
 		metadata["table_type"] = tableType
 		metadata["comment"] = tableComment
 
-		// Extract partition information if available
-		partitionInfo := extractPartitionInfo(createTableSQL)
-		if partitionInfo != nil {
+		if partitionInfo := extractPartitionInfo(createTableSQL); partitionInfo != nil {
 			metadata["partition_info"] = partitionInfo
 		}
 
-		// Get indexes and primary key
-		indexes, primaryKey, err := GetTableIndexes(tableName, createTableSQL, tableType)
-		if err != nil {
-			log.Printf("Warning: Failed to get indexes for table %s: %v\n", tableName, err)
-		} else {
+		indexes, primaryKey, ierr := getTableIndexesWithTarget(ctx, "", tableName, createTableSQL, tableType)
+		if ierr == nil {
 			metadata["indexes"] = indexes
 			if len(primaryKey) > 0 {
 				metadata["primary_key"] = primaryKey
 			}
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
-
 	return metadata, nil
+}
+
+func inferTableType(createTableSQL string) string {
+	if strings.Contains(createTableSQL, "TAGS") || strings.Contains(createTableSQL, "TIME SERIES") {
+		return "TIME SERIES TABLE"
+	}
+	return "BASE TABLE"
 }
 
 // GetTableIndexes retrieves all indexes including primary key for a table
 func GetTableIndexes(tableName string, createTableSQL string, tableType string) ([]map[string]interface{}, []string, error) {
+	return getTableIndexesWithTarget(context.Background(), "", tableName, createTableSQL, tableType)
+}
+
+func getTableIndexesWithTarget(ctx context.Context, explicitURI, tableName, createTableSQL, tableType string) ([]map[string]interface{}, []string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+	ctx, cancel := withQueryTimeout(ctx, limits)
+	defer cancel()
+
 	var indexes []map[string]interface{}
 	var primaryKeyColumns []string
 
 	// If we already have the CREATE TABLE statement, use it directly
 	if createTableSQL != "" {
 		var err error
-		indexes, primaryKeyColumns, err = getTableIndexesFromCreateSQL(tableName, createTableSQL, tableType)
+		indexes, primaryKeyColumns, err = getTableIndexesFromCreateSQL(ctx, explicitURI, tableName, createTableSQL, tableType)
 		if err == nil && len(indexes) > 0 {
 			return indexes, primaryKeyColumns, nil
 		}
@@ -1179,22 +1015,12 @@ func GetTableIndexes(tableName string, createTableSQL string, tableType string) 
 
 	// Otherwise, get CREATE TABLE statement and process
 	if createTableSQL == "" {
-		// Get the create table statement
 		query := fmt.Sprintf("SHOW CREATE TABLE %s", tableName)
-		err := GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-			rows, err := db.Query(query)
-			if err != nil {
-				return fmt.Errorf("failed to get CREATE TABLE statement: %v", err)
+		err := executeWithConnection(ctx, explicitURI, func(db *sql.DB) error {
+			columns, rows, qerr := queryTableLimited(ctx, db, query, nil, limits)
+			if qerr != nil {
+				return fmt.Errorf("failed to get CREATE TABLE statement: %w", qerr)
 			}
-			defer rows.Close()
-
-			// Get column names
-			columns, err := rows.Columns()
-			if err != nil {
-				return fmt.Errorf("failed to get column names: %v", err)
-			}
-
-			// Find create_statement column index
 			createColumnIndex := -1
 			for i, col := range columns {
 				if strings.ToLower(col) == "create_statement" {
@@ -1202,61 +1028,33 @@ func GetTableIndexes(tableName string, createTableSQL string, tableType string) 
 					break
 				}
 			}
-
 			if createColumnIndex == -1 {
 				return fmt.Errorf("create_statement column not found in SHOW CREATE TABLE result")
 			}
-
-			// Scan row data
-			if rows.Next() {
-				// Initialize values slice for scanning
-				values := make([]interface{}, len(columns))
-				valuePtrs := make([]interface{}, len(columns))
-				for i := range values {
-					valuePtrs[i] = &values[i]
-				}
-
-				// Scan row
-				if err := rows.Scan(valuePtrs...); err != nil {
-					return fmt.Errorf("failed to scan SHOW CREATE TABLE row: %v", err)
-				}
-
-				// Extract create statement
-				val := values[createColumnIndex]
-				if byteVal, ok := val.([]byte); ok {
-					createTableSQL = string(byteVal)
-				} else if strVal, ok := val.(string); ok {
-					createTableSQL = strVal
-				} else {
-					return fmt.Errorf("unexpected type for create_statement column")
-				}
-			} else {
+			if len(rows) == 0 || createColumnIndex >= len(rows[0]) {
 				return fmt.Errorf("no rows returned by SHOW CREATE TABLE %s", tableName)
 			}
-
-			// Determine table type if not provided
+			v, ok := rows[0][createColumnIndex].(string)
+			if !ok {
+				return fmt.Errorf("unexpected type for create_statement column")
+			}
+			createTableSQL = v
 			if tableType == "" {
-				if strings.Contains(createTableSQL, "TAGS") || strings.Contains(createTableSQL, "TIME SERIES") {
-					tableType = "TIME SERIES TABLE"
-				} else {
-					tableType = "BASE TABLE"
-				}
+				tableType = inferTableType(createTableSQL)
 			}
 			return nil
 		})
-
 		if err != nil {
 			return nil, nil, err
 		}
 
-		// Process the CREATE TABLE statement
 		var processErr error
-		indexes, primaryKeyColumns, processErr = getTableIndexesFromCreateSQL(tableName, createTableSQL, tableType)
+		indexes, primaryKeyColumns, processErr = getTableIndexesFromCreateSQL(ctx, explicitURI, tableName, createTableSQL, tableType)
 		if processErr != nil || len(indexes) == 0 {
-			// Fallback to PostgreSQL system tables if the first method fails
-			indexes, primaryKeyColumns, processErr = getTableIndexesFromSystemTables(tableName)
+			// Fall back to PostgreSQL system tables if the first method fails
+			indexes, primaryKeyColumns, processErr = getTableIndexesFromSystemTables(ctx, explicitURI, tableName)
 			if processErr != nil {
-				return nil, nil, fmt.Errorf("failed to get indexes using any method: %v", processErr)
+				return nil, nil, fmt.Errorf("failed to get indexes using any method: %w", processErr)
 			}
 		}
 	}
@@ -1265,7 +1063,10 @@ func GetTableIndexes(tableName string, createTableSQL string, tableType string) 
 }
 
 // getTableIndexesFromSystemTables retrieves indexes using PostgreSQL system tables
-func getTableIndexesFromSystemTables(tableName string) ([]map[string]interface{}, []string, error) {
+func getTableIndexesFromSystemTables(ctx context.Context, explicitURI, tableName string) ([]map[string]interface{}, []string, error) {
+	ctx = normalizeContext(ctx)
+	limits := currentQueryLimits()
+
 	var indexes []map[string]interface{}
 	var primaryKeyColumns []string
 
@@ -1287,70 +1088,75 @@ func getTableIndexesFromSystemTables(tableName string) ([]map[string]interface{}
 		ORDER BY
 			i.relname, a.attnum;
 	`
-	err := GetPoolManager().ExecuteWithConnection(context.Background(), func(db *sql.DB) error {
-		rows, err := db.Query(query, tableName)
-		if err != nil {
-			return fmt.Errorf("failed to get indexes from system tables: %v", err)
+	err := executeWithConnection(ctx, explicitURI, func(db *sql.DB) error {
+		columns, rows, qerr := queryTableLimited(ctx, db, query, []interface{}{tableName}, limits)
+		if qerr != nil {
+			return fmt.Errorf("failed to get indexes from system tables: %w", qerr)
 		}
-		defer rows.Close()
-
-		// Map to group columns by index name
-		indexMap := make(map[string]map[string]interface{})
-
-		for rows.Next() {
-			var indexName, columnName, indexType string
-			var isPrimary, isUnique bool
-
-			if err := rows.Scan(&indexName, &columnName, &isPrimary, &isUnique, &indexType); err != nil {
-				return err
+		nameIdx, colIdx, primIdx, uniqIdx := -1, -1, -1, -1
+		for i, col := range columns {
+			switch strings.ToLower(col) {
+			case "index_name":
+				nameIdx = i
+			case "column_name":
+				colIdx = i
+			case "is_primary":
+				primIdx = i
+			case "is_unique":
+				uniqIdx = i
 			}
+		}
+		if nameIdx == -1 || colIdx == -1 {
+			return fmt.Errorf("unexpected index metadata columns")
+		}
 
-			// For primary key indexes
+		indexMap := make(map[string]map[string]interface{})
+		for _, row := range rows {
+			if nameIdx >= len(row) || colIdx >= len(row) {
+				continue
+			}
+			indexName := interfaceString(row[nameIdx])
+			columnName := interfaceString(row[colIdx])
+			isPrimary := primIdx != -1 && primIdx < len(row) && interfaceBool(row[primIdx])
+			isUnique := uniqIdx != -1 && uniqIdx < len(row) && interfaceBool(row[uniqIdx])
+
 			if isPrimary {
 				primaryKeyColumns = append(primaryKeyColumns, columnName)
 			}
-
-			// Initialize the index in the map if it doesn't exist
 			if _, exists := indexMap[indexName]; !exists {
 				indexMap[indexName] = map[string]interface{}{
 					"name":    indexName,
 					"columns": []string{},
 				}
-				if isUnique {
-					indexMap[indexName]["unique"] = true
-				}
 			}
-
-			// Add column to the columns array for this index
-			columns := indexMap[indexName]["columns"].([]string)
-			indexMap[indexName]["columns"] = append(columns, columnName)
+			if isUnique {
+				indexMap[indexName]["unique"] = true
+			}
+			cols := indexMap[indexName]["columns"].([]string)
+			indexMap[indexName]["columns"] = append(cols, columnName)
 		}
 
-		// Convert map to array
 		indexes = make([]map[string]interface{}, 0, len(indexMap))
 		for _, idx := range indexMap {
 			indexes = append(indexes, idx)
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return nil, nil, err
 	}
-
 	return indexes, primaryKeyColumns, nil
 }
 
 // getTableIndexesFromCreateSQL extracts index information from CREATE TABLE statement
-func getTableIndexesFromCreateSQL(tableName string, createTableSQL string, tableType string) ([]map[string]interface{}, []string, error) {
+func getTableIndexesFromCreateSQL(ctx context.Context, explicitURI, tableName string, createTableSQL string, tableType string) ([]map[string]interface{}, []string, error) {
 	indexes := []map[string]interface{}{}
 	primaryKeyColumns := []string{}
 
 	// For time series tables, handle differently
 	if tableType == "TIME SERIES TABLE" {
 		// Get table columns to identify timestamp column and data types
-		tableColumns, err := GetTableColumns(tableName)
+		tableColumns, err := getTableColumnsWithTarget(ctx, explicitURI, tableName)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get table columns: %v", err)
 		}
